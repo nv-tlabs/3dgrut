@@ -68,14 +68,29 @@ def estimate_normalizing_transform(poses: np.ndarray) -> np.ndarray:
     s = np.linalg.norm(v)
     c = np.dot(avg_down, target_down)
 
+    # Nearly anti-parallel: Rodrigues is ill-conditioned (and the old "aligned" shortcut returned
+    # identity, leaving the scene upside down). First rotate by pi about an axis orthogonal to
+    # avg_down (maps avg_down -> -avg_down), then align -avg_down, which is now close to target_down.
+    flip = np.eye(3)
+    if 1 + c < 1e-6:
+        axis = np.cross(avg_down, [1.0, 0.0, 0.0])
+        if np.linalg.norm(axis) < 0.5:
+            axis = np.cross(avg_down, [0.0, 0.0, 1.0])
+        axis = axis / np.linalg.norm(axis)
+        flip = 2.0 * np.outer(axis, axis) - np.eye(3)
+        avg_down = -avg_down
+        v = np.cross(avg_down, target_down)
+        s = np.linalg.norm(v)
+        c = np.dot(avg_down, target_down)
+
     if s < 1e-6:  # Vectors are already aligned
-        rotation_matrix = np.eye(3)
+        rotation_matrix = flip
     else:
         # Skew-symmetric matrix
         vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
 
-        # Rodrigues' rotation formula
-        rotation_matrix = np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+        # Rodrigues' rotation formula; (1 - c) / s^2 == 1 / (1 + c) for unit vectors, and 1 + c >= 1e-6 here
+        rotation_matrix = (np.eye(3) + vx + vx @ vx / (1 + c)) @ flip
 
     # Create 4x4 transformation matrix
     transform = np.eye(4)
