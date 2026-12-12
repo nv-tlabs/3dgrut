@@ -227,6 +227,7 @@ __global__ void renderBalanced(threedgut::RenderParameters params,
 #define NHT_BWD_LB
 #endif
 
+template <bool CollectGrowthStats>
 __global__ NHT_BWD_LB void renderBackward(threedgut::RenderParameters params,
                                           const tcnn::uvec2* __restrict__ sortedTileRangeIndicesPtr,
                                           const uint32_t* __restrict__ sortedTileDataPtr,
@@ -248,7 +249,8 @@ __global__ NHT_BWD_LB void renderBackward(threedgut::RenderParameters params,
                                           tcnn::vec4* __restrict__ particlesProjectedConicOpacityGradPtr,
                                           float* __restrict__ particlesGlobalDepthGradPtr,
                                           float* __restrict__ particlesPrecomputedFeaturesGradPtr,
-                                          const uint64_t* __restrict__ parameterGradientMemoryHandles) {
+                                          const uint64_t* __restrict__ parameterGradientMemoryHandles,
+                                          float3* __restrict__ growthStats) {
 
     auto ray = initializeBackwardRay<TGUTRenderer::TRayPayloadBackward>(params,
                                                                         sensorRayOriginPtr,
@@ -261,20 +263,21 @@ __global__ NHT_BWD_LB void renderBackward(threedgut::RenderParameters params,
 
     // TGUTModel::evalBackward(params, ray, {parameterMemoryHandles}, {parameterGradientMemoryHandles});
 
-    TGUTBackwardRenderer::eval(params,
-                               ray,
-                               sortedTileRangeIndicesPtr,
-                               sortedTileDataPtr,
-                               particlesProjectedPositionPtr,
-                               particlesProjectedConicOpacityPtr,
-                               particlesGlobalDepthPtr,
-                               particlesPrecomputedFeaturesPtr,
-                               {parameterMemoryHandles},
-                               particlesProjectedPositionGradPtr,
-                               particlesProjectedConicOpacityGradPtr,
-                               particlesGlobalDepthGradPtr,
-                               particlesPrecomputedFeaturesGradPtr,
-                               {parameterGradientMemoryHandles});
+    TGUTBackwardRenderer::eval<CollectGrowthStats>(params,
+                                                   ray,
+                                                   sortedTileRangeIndicesPtr,
+                                                   sortedTileDataPtr,
+                                                   particlesProjectedPositionPtr,
+                                                   particlesProjectedConicOpacityPtr,
+                                                   particlesGlobalDepthPtr,
+                                                   particlesPrecomputedFeaturesPtr,
+                                                   {parameterMemoryHandles},
+                                                   particlesProjectedPositionGradPtr,
+                                                   particlesProjectedConicOpacityGradPtr,
+                                                   particlesGlobalDepthGradPtr,
+                                                   particlesPrecomputedFeaturesGradPtr,
+                                                   {parameterGradientMemoryHandles},
+                                                   growthStats);
 }
 
 __global__ void projectBackward(tcnn::uvec2 tileGrid,

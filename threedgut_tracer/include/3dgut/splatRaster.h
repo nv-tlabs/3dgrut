@@ -22,6 +22,7 @@
 #include <pybind11_json/pybind11_json.hpp>
 
 #include <deque>
+#include <optional>
 #include <string>
 
 using TTimestamp = int64_t;
@@ -83,7 +84,8 @@ public:
              torch::Tensor rayRadianceDensity,
              torch::Tensor rayRadianceDensityGradient,
              torch::Tensor rayHitDistance,
-             torch::Tensor rayHitDistanceGradient);
+             torch::Tensor rayHitDistanceGradient,
+             const std::optional<torch::Tensor>& growthStats = std::nullopt);
 
     std::map<std::string, float>
     collectTimes();

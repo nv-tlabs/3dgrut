@@ -171,6 +171,7 @@ class Tracer:
             mog_sph,
             sensor_params,
             sensor_poses,
+            growth_stats=None,
         ):
             particle_density = torch.concat(
                 [mog_pos, mog_dns, mog_rot, mog_scl, torch.zeros_like(mog_dns)], dim=1
@@ -207,6 +208,7 @@ class Tracer:
                 ray_hit_distance,
                 particle_density,
                 particle_features,
+                growth_stats,
             )
 
             ctx.frame_id = frame_id
@@ -238,13 +240,16 @@ class Tracer:
                 ray_hit_distance,
                 particle_density,
                 particle_features,
-            ) = ctx.saved_variables
+                growth_stats,
+            ) = ctx.saved_tensors
 
             frame_id = ctx.frame_id
             n_active_features = ctx.n_active_features
             sensor_params = ctx.sensor_params
             sensor_poses = ctx.sensor_poses
 
+            # Keep ordinary renders compatible with the original extension.
+            stats_args = () if growth_stats is None else (growth_stats,)
             particle_density_grd, particle_features_grd = ctx.tracer_wrapper.trace_bwd(
                 frame_id,
                 n_active_features,
@@ -262,6 +267,7 @@ class Tracer:
                 ray_features_density_grd,
                 ray_hit_distance,
                 ray_hit_distance_grd,
+                *stats_args,
             )
 
             mog_pos_grd, mog_dns_grd, mog_rot_grd, mog_scl_grd, _ = torch.split(
@@ -282,11 +288,15 @@ class Tracer:
                 mog_sph_grd.contiguous(),
                 None,  # sensor_params
                 None,  # sensor_poses
+                None,  # growth_stats
             )
 
     def __init__(self, conf):
         self.device = "cuda"
         self.conf = conf
+        # During growth the strategy owns a zero-initialized [N, 3] buffer.
+        # Backward adds pixel count, sum(dL/density) and sum((dL/density)^2) to each row.
+        self.growth_stats: torch.Tensor | None = None
 
         torch.zeros(1, device=self.device)  # Create a dummy tensor to force cuda context init
         load_3dgut_plugin(conf)
@@ -326,6 +336,7 @@ class Tracer:
                 gaussians.get_features().contiguous(),
                 sensor,
                 poses,
+                self.growth_stats if train else None,
             )
 
             # pred_features_alpha is [..., RAY_FEATURE_DIM + 1]: features (fp32) + density

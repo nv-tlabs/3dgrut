@@ -92,6 +92,7 @@ public:
                           const float* featureDensityGradientCudaPtr,
                           tcnn::vec3* worldRayOriginGradientCudaPtr,
                           tcnn::vec3* worldRayDirectionGradientCudaPtr,
+                          float* growthStats,
                           Parameters& parameters,
                           int cudaDeviceIndex,
                           cudaStream_t cudaStream);

@@ -276,7 +276,8 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
                       torch::Tensor rayRadianceDensity,
                       torch::Tensor rayRadianceDensityGradient,
                       torch::Tensor rayHitDistance,
-                      torch::Tensor rayHitDistanceGradient) {
+                      torch::Tensor rayHitDistanceGradient,
+                      const std::optional<torch::Tensor>& growthStats) {
 
     const int cudaDeviceIndex = rayOrigin.get_device();
     cudaStream_t cudaStream   = at::cuda::getCurrentCUDAStream(cudaDeviceIndex);
@@ -285,6 +286,16 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
     const int height = rayOrigin.size(1);
 
     const uint32_t numParticles = particleDensity.size(0);
+
+    if (growthStats) {
+        TORCH_CHECK(FEATURE_TRANSFORM_TYPE == 0 && GAUSSIAN_K_BUFFER_SIZE == 0 && GAUSSIAN_GLOBAL_Z_ORDER && !FINE_GRAINED_LOAD_BALANCING,
+                    "Growth statistics require SH features and default 3DGUT splat ordering.");
+        TORCH_CHECK(growthStats->is_cuda() && growthStats->device() == particleDensity.device() &&
+                        growthStats->scalar_type() == torch::kFloat32 && growthStats->is_contiguous() &&
+                        growthStats->dim() == 2 && growthStats->size(0) == numParticles && growthStats->size(1) == 3 &&
+                        !growthStats->requires_grad(),
+                    "Expected a detached, contiguous float32 growth_stats tensor of shape [N, 3] on the particle device.");
+    }
 
     const torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
 
@@ -338,6 +349,7 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
         reinterpret_cast<const float*>(voidDataPtr(rayRadianceDensityGradient)),
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayOriginGradient)) : nullptr,
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayDirectionGradient)) : nullptr,
+        growthStats ? growthStats->data_ptr<float>() : nullptr,
         m_parameters, cudaDeviceIndex, cudaStream);
 
     CUDA_CHECK_LAST(m_logger);

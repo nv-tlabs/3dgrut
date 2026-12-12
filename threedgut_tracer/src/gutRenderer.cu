@@ -429,6 +429,7 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
                                                          const float* featureDensityGradientCudaPtr,
                                                          vec3* worldRayOriginGradientCudaPtr,    // TODO: not implemented yet
                                                          vec3* worldRayDirectionGradientCudaPtr, // TODO: not implemented yet
+                                                         float* growthStats,
                                                          Parameters& parameters,
                                                          int cudaDeviceIndex,
                                                          cudaStream_t cudaStream) {
@@ -468,7 +469,8 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
 
     {
         const auto renderProfile = DeviceLaunchesLogger::ScopePush{deviceLaunchesLogger, "render-backward::render"};
-        ::renderBackward<<<dim3{tileGrid.x, tileGrid.y, 1u}, dim3{GUTParameters::Tiling::BlockX, GUTParameters::Tiling::BlockY, 1u}, 0, cudaStream>>>(
+        auto kernel              = growthStats ? ::renderBackward<true> : ::renderBackward<false>;
+        kernel<<<dim3{tileGrid.x, tileGrid.y, 1u}, dim3{GUTParameters::Tiling::BlockX, GUTParameters::Tiling::BlockY, 1u}, 0, cudaStream>>>(
             params,
             (const tcnn::uvec2*)m_forwardContext->sortedTileRangeIndices.data(),
             (const uint32_t*)m_forwardContext->sortedTileParticleIdx.data(),
@@ -490,7 +492,8 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
             (tcnn::vec4*)m_forwardContext->particlesProjectedConicOpacityGradient.data(),
             (float*)m_forwardContext->particlesGlobalDepthGradient.data(),
             (float*)m_forwardContext->particlesPrecomputedFeaturesGradient.data(),
-            parameters.m_dptrGradientsBuffer);
+            parameters.m_dptrGradientsBuffer,
+            reinterpret_cast<float3*>(growthStats));
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
     }
 
