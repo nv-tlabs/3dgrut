@@ -1,0 +1,197 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+
+from threedgrut.model.model import MixtureOfGaussians
+from threedgrut.strategy.tailor.growth import (
+    GrowthController,
+    _growth_targets,
+    _parent_weights,
+    _sample,
+)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    # Use the native SH fields and optimizer on CPU. The renderer only supplies the stats buffer here.
+    monkeypatch.setattr("threedgut_tracer.Tracer", lambda conf: SimpleNamespace(growth_stats=None))
+    with initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[4] / "configs"), version_base=None):
+        conf = compose(config_name="apps/colmap_3dgut", overrides=["model.background.name=skip-background"])
+    model = MixtureOfGaussians(conf, scene_extent=1000)
+    model.positions = torch.nn.Parameter(torch.arange(18, dtype=torch.float32).reshape(6, 3))
+    model.rotation = torch.nn.Parameter(torch.tensor([[1.0, 0, 0, 1]] * 6))
+    model.scale = torch.nn.Parameter(torch.tensor([[1.0, 1, 1], [2.0, 3, 4]] * 3).log())
+    model.density = torch.nn.Parameter(torch.zeros(6, 1))
+    model.features_albedo = torch.nn.Parameter(model.positions.detach().clone())
+    model.features_specular = torch.nn.Parameter(torch.ones(6, model.particle_feature_dim - 3))
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(4114)
+        yield model
+
+
+def _start(model, cap, iterations):
+    model.conf.n_iterations = iterations
+    growth = GrowthController(model.conf, model, cap)
+    growth.init_densification_buffer()
+    return growth
+
+
+def _step(model):
+    for param in model.parameters():
+        param.grad = torch.arange(1, param.numel() + 1, dtype=param.dtype).reshape_as(param)
+    model.optimizer.step()
+    model.optimizer.zero_grad()
+
+
+def test_growth_schedule():
+    targets = _growth_targets(10, 1010, 30000)
+    assert list(targets) == list(range(500, 24000, 500))
+    assert list(targets.values()) == [int(10 + 1000 * (2 * i / 47 - (i / 47) ** 2)) for i in range(1, 48)]
+    for iterations in (3, 17, 91, 999):
+        targets = _growth_targets(10, 30, iterations)
+        assert 0 < min(targets) <= max(targets) < 4 * iterations // 5
+        assert targets[max(targets)] == 30
+    for args in ((1, 1, 2), (0, 1, 3), (1, 0, 3)):
+        with pytest.raises(ValueError):
+            _growth_targets(*args)
+
+
+def test_parent_probabilities():
+    stats = torch.tensor([[2, 3, 5], [1, -2, 4], [0, 0, 0], [1, 3, 1]], dtype=torch.float32)
+    opacity = torch.tensor([[0.75], [0.5], [0.5], [1.0]])
+    weights = _parent_weights(stats, opacity)
+    expected = torch.tensor([0.75, 0.25, 1e-12, 1e-12])
+    torch.testing.assert_close(weights / weights.sum(), expected, atol=1e-15, rtol=1e-6)
+    assert _sample(weights, 0).shape == (0,)
+    assert (_parent_weights(torch.zeros_like(stats), opacity) == 1e-12).all()
+    assert (_parent_weights(torch.full_like(stats, torch.nan), opacity) == 1e-12).all()
+
+
+@pytest.mark.parametrize("with_optimizer", [False, True])
+def test_initial_cap(model, with_optimizer):
+    if with_optimizer:
+        model.setup_optimizer()
+        _step(model)
+    original = dict(model.named_parameters())
+    growth = _start(model, 4, 30000)
+    assert growth.consolidation_update == 24000
+    assert model.renderer.growth_stats.shape == (4, 3)
+    for name, param in model.named_parameters():
+        assert torch.equal(param, original[name][:4])
+        if with_optimizer:
+            assert original[name] not in model.optimizer.state
+            assert model.optimizer.state[param]["exp_avg"].shape == param.shape
+    if not with_optimizer:
+        model.setup_optimizer()
+    _step(model)
+
+
+def test_seeded_clones_and_splits(model):
+    growth = _start(model, 11, 3)
+    model.setup_optimizer()
+    stats = model.renderer.growth_stats
+    stats[:, 0] = 1
+    stats[:, 1] = torch.arange(1, 7)
+    stats[:, 2] = stats[:, 1].square()
+    # Replay the three draws independently. Even rows are clones, odd rows are splits.
+    rng = torch.Generator().manual_seed(4114)
+    weights = torch.arange(1, 7, dtype=torch.float32).square() / 16
+    selected = torch.multinomial(weights, 5, generator=rng)
+    clones = selected[selected % 2 == 0].sort().values
+    splits = selected[selected % 2 == 1]
+    torch.multinomial(weights * torch.isin(torch.arange(6), clones), len(clones), generator=rng)
+    splits = torch.multinomial(weights * torch.isin(torch.arange(6), splits), len(splits), generator=rng)
+    parents = torch.cat((clones, splits))
+    # The non-unit quaternion rotates a local offset by 90 degrees about z.
+    x, y, z = torch.randn(len(splits), 3, generator=rng).unbind(1)
+    offsets = torch.stack((-3 * y, 2 * x, 4 * z), dim=1)
+    original = dict(model.named_parameters())
+    assert not growth.post_backward(0, 1000, None)
+    assert growth.post_optimizer_step(0, 1000, None)
+    for name, param in model.named_parameters():
+        assert torch.equal(param[:6], original[name])
+        if name not in ("scale", "positions"):
+            assert torch.equal(param[6:], original[name][parents])
+    first_split = 6 + len(clones)
+    assert torch.equal(model.positions[6:first_split], model.positions[clones])
+    assert torch.equal(model.scale[6:first_split], model.scale[clones])
+    torch.testing.assert_close(model.positions[first_split:], model.positions[splits] + offsets)
+    torch.testing.assert_close(model.get_scale()[first_split:], model.get_scale()[splits] / 1.6)
+    assert model.renderer.growth_stats is None
+    assert not growth.post_optimizer_step(1, 1000, None)
+
+
+def test_prune_regrow_and_continue_adam(model):
+    model.setup_optimizer()
+    _step(model)
+    growth = _start(model, 6, 4)
+    with torch.no_grad():
+        model.density.fill_(-10)
+    stats = model.renderer.growth_stats
+    stats[:, 0] = torch.arange(1, 7)
+    original = dict(model.named_parameters())
+    moments = {name: model.optimizer.state[p].copy() for name, p in original.items()}
+    # Already at the target. Pruning alone keeps the surviving accumulation history.
+    assert growth.post_optimizer_step(0, 1000, None)
+    rows = model.renderer.growth_stats[:, 0].long() - 1
+    assert len(rows) == 3 and torch.all(rows.diff() > 0)
+    for name, param in model.named_parameters():
+        assert torch.equal(param, original[name][rows])
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(model.optimizer.state[param][key], moments[name][key][rows])
+
+    # The last event replenishes the shortfall and skips pruning even at very low density.
+    _step(model)
+    original = dict(model.named_parameters())
+    moments = {name: model.optimizer.state[p].copy() for name, p in original.items()}
+    assert growth.post_optimizer_step(1, 1000, None)
+    assert model.num_gaussians == 6
+    for name, param in model.named_parameters():
+        assert torch.equal(param[:3], original[name])
+        state = model.optimizer.state[param]
+        assert state["step"] == 2
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(state[key][:3], moments[name][key])
+            assert state[key][3:].count_nonzero() == 0
+    _step(model)
+    for param in model.parameters():
+        assert model.optimizer.state[param]["step"] == 3
+        assert model.optimizer.state[param]["exp_avg"][3:].count_nonzero() > 0
+
+
+def test_short_horizon_limits_growth_to_one_child_per_parent(model):
+    growth = _start(model, 100, 3)
+    assert growth.targets == {1: 100}
+    assert growth.post_optimizer_step(0, 1000, None)
+    assert model.num_gaussians == 12
+
+
+def test_size_pruning_starts_after_first_tenth(model):
+    growth = _start(model, 6, 60)
+    stats = model.renderer.growth_stats
+    # A scene extent of 5 makes every row oversized. At update 6 this is still a no-op.
+    assert not growth.post_optimizer_step(5, 5, None)
+    assert model.renderer.growth_stats is stats
+    assert growth.post_optimizer_step(6, 5, None)
+    assert model.num_gaussians == 3
+    assert growth.post_optimizer_step(7, 1000, None)
+    assert model.renderer.growth_stats.shape == (6, 3)
+    assert model.renderer.growth_stats.count_nonzero() == 0
