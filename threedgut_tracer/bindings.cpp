@@ -104,7 +104,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     pybind11::class_<SplatRaster>(m, "SplatRaster")
         .def(pybind11::init<const nlohmann::json&>())
-        .def("trace", &SplatRaster::trace)
+        .def("trace", &SplatRaster::trace,
+             py::arg("frame_number"), py::arg("num_active_features"),
+             py::arg("particle_density"), py::arg("particle_radiance"),
+             py::arg("ray_origin"), py::arg("ray_direction"), py::arg("ray_timestamp"),
+             py::arg("sensor_model"), py::arg("start_timestamp"), py::arg("end_timestamp"),
+             py::arg("sensors_start_pose"), py::arg("sensors_end_pose"),
+             py::arg("rgb_scores") = py::none(), py::arg("white_background") = false)
         .def("trace_bwd", &SplatRaster::traceBwd,
              py::arg("frame_number"), py::arg("num_active_features"),
              py::arg("particle_density"), py::arg("particle_radiance"),

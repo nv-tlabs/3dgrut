@@ -63,7 +63,9 @@ public:
           TTimestamp startTimestamp,
           TTimestamp endTimestamp,
           torch::Tensor sensorsStartPose,
-          torch::Tensor sensorsEndPose);
+          torch::Tensor sensorsEndPose,
+          std::optional<torch::Tensor> rgbScores = std::nullopt,
+          bool whiteBackground                   = false);
 
     std::tuple<torch::Tensor, torch::Tensor>
     traceBwd(uint32_t frameNumber, int numActiveFeatures,

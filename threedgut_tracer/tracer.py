@@ -155,6 +155,10 @@ class SensorPose3DModel:
 
 
 class Tracer:
+    @staticmethod
+    def _pack_density(positions, densities, rotations, scales):
+        return torch.cat((positions, densities, rotations, scales, torch.zeros_like(densities)), dim=1).contiguous()
+
     class _Autograd(torch.autograd.Function):
         @staticmethod
         def forward(
@@ -173,9 +177,7 @@ class Tracer:
             sensor_poses,
             growth_stats=None,
         ):
-            particle_density = torch.concat(
-                [mog_pos, mog_dns, mog_rot, mog_scl, torch.zeros_like(mog_dns)], dim=1
-            ).contiguous()
+            particle_density = Tracer._pack_density(mog_pos, mog_dns, mog_rot, mog_scl)
             particle_features = mog_sph.contiguous()
 
             ray_time = (
@@ -309,6 +311,36 @@ class Tracer:
 
     def build_acc(self, gaussians, rebuild=True):
         pass  # no-op for 3DGUT
+
+    @torch.no_grad()
+    def rgb_removal_scorer(self, gaussians, white_background: bool):
+        """Pack a frozen SH model once and return a per-view squared RGB error function."""
+        density = self._pack_density(
+            gaussians.positions, gaussians.get_density(), gaussians.get_rotation(), gaussians.get_scale()
+        )
+        features = gaussians.get_features().contiguous()
+        degree = gaussians.n_active_features
+
+        def score_view(batch: Batch) -> torch.Tensor:
+            sensor, poses = self.__create_camera_parameters(batch)
+            scores = density.new_zeros(len(density), dtype=torch.float64)
+            self.tracer_wrapper.trace(
+                0,
+                degree,
+                density,
+                features,
+                batch.rays_ori.contiguous(),
+                batch.rays_dir.contiguous(),
+                torch.full_like(batch.rays_ori[..., :1], poses.timestamps_us[0], dtype=torch.long),
+                sensor,
+                *poses.timestamps_us,
+                *poses.T_world_sensors,
+                rgb_scores=scores,
+                white_background=white_background,
+            )
+            return scores
+
+        return score_view
 
     def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0):
         rays_o = gpu_batch.rays_ori

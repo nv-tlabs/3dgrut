@@ -19,6 +19,7 @@
 #endif
 #endif
 
+#include <3dgut/kernels/cuda/renderers/rgbScore.cuh>
 #include <3dgut/threedgut.cuh>
 
 #include <3dgut/renderer/gutRenderer.h>
@@ -247,7 +248,9 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
                                                         int* particlesVisibilityCudaPtr,
                                                         Parameters& parameters,
                                                         int cudaDeviceIndex,
-                                                        cudaStream_t cudaStream) {
+                                                        cudaStream_t cudaStream,
+                                                        double* rgbScores,
+                                                        bool whiteBackground) {
 
     if (!m_forwardContext) {
         m_forwardContext = std::make_unique<GutRenderForwardContext>(cudaStream);
@@ -415,6 +418,21 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
             parameters.m_dptrParametersBuffer);
 #endif
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
+
+#if FEATURE_TRANSFORM_TYPE == 0 && !FEATURE_OUTPUT_HALF
+        if (rgbScores) {
+            constexpr uint32_t warps = GUTParameters::Tiling::NumWarps;
+            const dim3 grid(div_round_up<uint32_t>(params.resolution.x, warps), params.resolution.y);
+            scoreRGB<<<grid, dim3(GUTParameters::Tiling::WarpSize, warps), 0, cudaStream>>>(
+                params, tileGrid.x,
+                static_cast<const uvec2*>(m_forwardContext->sortedTileRangeIndices.data()),
+                static_cast<const uint32_t*>(m_forwardContext->sortedTileParticleIdx.data()),
+                sensorRayOriginCudaPtr, sensorRayDirectionCudaPtr, sensorPoseToMat(sensorPoseInv),
+                static_cast<const vec3*>(m_forwardContext->particlesPrecomputedFeatures.data()),
+                parameters.m_dptrParametersBuffer, featureDensityCudaPtr, whiteBackground, rgbScores);
+            CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
+        }
+#endif
     }
 
     return Status();
