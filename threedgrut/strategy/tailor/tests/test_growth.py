@@ -27,6 +27,8 @@ from threedgrut.strategy.tailor.growth import (
     _parent_weights,
     _sample,
 )
+from threedgrut.strategy.tailor.strategy import SelectionSummary, TailorStrategy
+from threedgrut.strategy.tailor.view_coverage import ViewCoverage
 
 
 @pytest.fixture
@@ -195,3 +197,69 @@ def test_size_pruning_starts_after_first_tenth(model):
     assert growth.post_optimizer_step(7, 1000, None)
     assert model.renderer.growth_stats.shape == (6, 3)
     assert model.renderer.growth_stats.count_nonzero() == 0
+
+
+def test_invalid_scale_fails_before_growth(model):
+    config = SimpleNamespace(n_iterations=10, strategy=SimpleNamespace(threshold_scale=0))
+    with pytest.raises(ValueError, match="threshold_scale"):
+        TailorStrategy(config, model, ViewCoverage(4, {"frame.png": 1.0}))
+    assert model.num_gaussians == 6 and model.renderer.growth_stats is None
+
+
+@pytest.mark.parametrize(
+    "scores,rows,fallback",
+    [
+        ([0, 4e-5, 0, 1.5e-5, 3e-5, 0], [1, 4], False),
+        ([0] * 6, [0], True),
+        ([1] * 6, list(range(6)), False),
+    ],
+)
+def test_select_once_and_refine(model, monkeypatch, scores, rows, fallback):
+    config = SimpleNamespace(n_iterations=10, strategy=SimpleNamespace(threshold_scale=2.0))
+    coverage = ViewCoverage(6, {"frame.png": 1.0})
+    strategy = TailorStrategy(config, model, coverage)
+    strategy.init_densification_buffer()
+    model.setup_optimizer()
+    events = []
+
+    def score(teacher, dataset, weights):
+        assert weights == coverage.weights_by_filename
+        assert teacher.optimizer.state[teacher.positions]["step"] == 8
+        assert not torch.is_grad_enabled()
+        events.append("score")
+        return torch.tensor(scores)
+
+    monkeypatch.setattr("threedgrut.strategy.tailor.strategy.score_training_views", score)
+    model.renderer.build_acc = lambda model, rebuild: events.append(("rebuild", model.num_gaussians))
+    model.renderer.render = lambda model, *args: model.num_gaussians
+    for step in range(8):
+        assert model(None, train=True) == 6
+        _step(model)
+        assert not strategy.post_optimizer_step(step, model.scene_extent, None)
+
+    # The scored teacher stays intact through validation, until the next training forward.
+    assert strategy.teacher_scores is not None and strategy.selection is None
+    assert model.renderer.growth_stats is None
+    assert model(None, train=False) == 6
+    assert events == ["score"]
+    original = dict(model.named_parameters())
+    moments = {name: model.optimizer.state[p].copy() for name, p in original.items()}
+
+    assert model(None, train=True) == len(rows)
+    assert strategy.teacher_scores is None
+    assert strategy.selection == SelectionSummary(6, len(rows), fallback)
+    for name, param in model.named_parameters():
+        assert torch.equal(param, original[name][rows])
+        if len(rows) == 6:
+            assert param is original[name]
+        state = model.optimizer.state[param]
+        assert state["step"] == 8
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(state[key], moments[name][key][rows])
+
+    for step in range(8, 10):
+        _step(model)
+        assert not strategy.post_optimizer_step(step, model.scene_extent, None)
+        assert model(None, train=True) == len(rows)
+    assert model.optimizer.state[model.positions]["step"] == 10
+    assert events == (["score", ("rebuild", len(rows))] if len(rows) < 6 else ["score"])
