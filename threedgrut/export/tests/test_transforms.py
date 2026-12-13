@@ -18,7 +18,7 @@
 import numpy as np
 import pytest
 
-pytest.importorskip("pxr")
+pytest.importorskip("pxr", reason="usd-core (pxr) is only available on linux x86_64")
 
 from threedgrut.export.transforms import estimate_normalizing_transform
 
