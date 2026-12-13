@@ -197,7 +197,17 @@ class Trainer3DGRUT:
     def init_dataloaders(self, conf: DictConfig):
         from threedgrut.datasets.utils import configure_dataloader_for_platform
 
+        # Check Tailor inputs before starting workers or compiling the renderer.
+        is_tailor = conf.strategy.method == "TailorStrategy"
+        if is_tailor:
+            from threedgrut.strategy.tailor import config as tailor_config
+
+            tailor_config.validate_config(conf)
+
         train_dataset, val_dataset = datasets.make(name=conf.dataset.type, config=conf, ray_jitter=None)
+        if is_tailor:
+            self._tailor_coverage = tailor_config.prepare_coverage(train_dataset)
+
         train_dataloader_kwargs = configure_dataloader_for_platform(
             {
                 "num_workers": conf.num_workers,
@@ -261,6 +271,10 @@ class Trainer3DGRUT:
 
                 self.strategy = MCMCStrategy(conf, self.model)
                 logger.info("🔆 Using MCMC strategy")
+            case "TailorStrategy":
+                from threedgrut.strategy.tailor.strategy import TailorStrategy
+
+                self.strategy = TailorStrategy(conf, self.model, self._tailor_coverage)
             case _:
                 raise ValueError(f"unrecognized model.strategy {conf.strategy.method}")
 

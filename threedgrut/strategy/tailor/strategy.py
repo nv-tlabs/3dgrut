@@ -48,6 +48,12 @@ class TailorStrategy(GrowthController):
         self.coverage = coverage
         self.teacher_scores: torch.Tensor | None = None
         self.selection: SelectionSummary | None = None
+        logger.info(
+            "Using Tailor with COLMAP, global-shutter pinholes, 3DGUT, default splat order, "
+            "SH, sigmoid density, fixed background and Adam. "
+            f"Coverage cap={self.exploration_cap}, consolidation update={self.consolidation_update}, "
+            f"threshold_scale={config.strategy.threshold_scale}"
+        )
 
     @torch.no_grad()
     def _post_optimizer_step(self, step: int, scene_extent: float, train_dataset, batch=None, writer=None) -> bool:

@@ -31,8 +31,8 @@ _RGB_THRESHOLD = 1.0861312095724554e-5
 
 
 def validate_threshold_scale(threshold_scale: float) -> None:
-    if not math.isfinite(threshold_scale) or threshold_scale <= 0:
-        raise ValueError("threshold_scale must be finite and positive")
+    if type(threshold_scale) not in (int, float) or not math.isfinite(threshold_scale) or threshold_scale <= 0:
+        raise ValueError("strategy.threshold_scale must be finite and positive")
 
 
 @torch.no_grad()

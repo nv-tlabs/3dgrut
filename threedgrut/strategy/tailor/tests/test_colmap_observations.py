@@ -25,6 +25,7 @@ from threedgrut.datasets.utils import (
     read_colmap_points3D_text,
 )
 from threedgrut.strategy.tailor.colmap_observations import read_training_observations
+from threedgrut.strategy.tailor.config import prepare_coverage
 
 # Cameras store (width, height, fx, fy). Images have identity rotation and lie on the x axis.
 CAMERAS = {7: (19, 13, 20, 16), 10: (12, 8, 8, 10), 23: (8, 6, 8, 6)}
@@ -136,6 +137,23 @@ def test_no_training_observations(scene):
     dataset = ColmapDataset(scene, device="cpu", downsample_factor=2, camera_ids=[10], test_split_interval=0)
     with pytest.raises(ValueError, match="No COLMAP point observations in the training split"):
         read_training_observations(dataset)
+
+
+def test_coverage_uses_training_cameras(scene):
+    dataset = ColmapDataset(scene, device="cpu", downsample_factor=2, camera_ids=[7, 10], test_split_interval=4)
+    coverage = prepare_coverage(dataset)
+    assert coverage.exploration_cap > 0
+    assert set(coverage.weights_by_filename) == {"left/shared.png", "right/shared.png", "right/z.png"}
+    assert coverage.weights_by_filename["right/z.png"] == 0
+
+    params = dataset.intrinsics[7][0]
+    params["radial_coeffs"][0] = 0.1
+    with pytest.raises(ValueError, match="camera 7.*radial_coeffs"):
+        prepare_coverage(dataset)
+    params["radial_coeffs"][0] = 0.0
+    params["shutter_type"] = "ROLLING"
+    with pytest.raises(ValueError, match="global-shutter.*camera 7"):
+        prepare_coverage(dataset)
 
 
 def test_default_point_reader(scene):
