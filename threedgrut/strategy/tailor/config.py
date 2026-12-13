@@ -21,6 +21,11 @@
 
 """Check the supported Tailor training path before creating workers or compiling the renderer."""
 
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
 from omegaconf import DictConfig, OmegaConf
 
 from threedgrut.datasets.dataset_colmap import ColmapDataset
@@ -59,7 +64,12 @@ def validate_config(conf: DictConfig) -> None:
     validate_threshold_scale(conf.strategy.threshold_scale)
 
 
-def prepare_coverage(dataset: ColmapDataset) -> ViewCoverage:
+@dataclass(frozen=True)
+class TrainingCoverage(ViewCoverage):
+    scene_id: str
+
+
+def prepare_coverage(dataset: ColmapDataset) -> TrainingCoverage:
     """Validate the cameras used for training and compute the budget from their sparse tracks."""
     for camera_id in {image.camera_id for image in dataset.cam_extrinsics}:
         params, _, _, camera, _ = dataset.intrinsics[camera_id]
@@ -69,4 +79,20 @@ def prepare_coverage(dataset: ColmapDataset) -> ViewCoverage:
             if any(params[key]):
                 raise ValueError(f"Tailor requires undistorted images, COLMAP camera {camera_id} has nonzero {key}")
 
-    return compute_coverage(read_training_observations(dataset))
+    observations = read_training_observations(dataset)
+    coverage = compute_coverage(observations)
+
+    # Identify the ordered reconstruction and loaded cameras. Check image and mask metadata
+    # without decoding or reading all training images a second time.
+    scene = hashlib.sha256(dataset.get_poses().tobytes())
+    scene.update(observations.point_ids.tobytes())
+    scene.update(observations.xyz.tobytes())
+    for i, image in enumerate(dataset.cam_extrinsics):
+        params = dataset.intrinsics[image.camera_id][0]
+        scene.update(json.dumps([image.id, image.name, params], sort_keys=True).encode())
+        scene.update(observations.point_rows_by_view[i].tobytes())
+        for path in (Path(dataset.image_paths[i]), Path(dataset.mask_paths[i])):
+            if path.is_file():
+                stat = path.stat()
+                scene.update(f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return TrainingCoverage(coverage.exploration_cap, coverage.weights_by_filename, scene.hexdigest())

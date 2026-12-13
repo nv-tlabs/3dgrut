@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ import torch
 from hydra import compose, initialize_config_dir
 
 from threedgrut.model.model import MixtureOfGaussians
+from threedgrut.strategy.tailor.config import TrainingCoverage
 from threedgrut.strategy.tailor.growth import (
     GrowthController,
     _growth_targets,
@@ -28,7 +30,6 @@ from threedgrut.strategy.tailor.growth import (
     _sample,
 )
 from threedgrut.strategy.tailor.strategy import SelectionSummary, TailorStrategy
-from threedgrut.strategy.tailor.view_coverage import ViewCoverage
 
 
 @pytest.fixture
@@ -36,7 +37,9 @@ def model(monkeypatch):
     # Use the native SH fields and optimizer on CPU. The renderer only supplies the stats buffer here.
     monkeypatch.setattr("threedgut_tracer.Tracer", lambda conf: SimpleNamespace(growth_stats=None))
     with initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[4] / "configs"), version_base=None):
-        conf = compose(config_name="apps/colmap_3dgut", overrides=["model.background.name=skip-background"])
+        conf = compose(
+            config_name="apps/colmap_3dgut", overrides=["strategy=tailor", "model.background.name=skip-background"]
+        )
     model = MixtureOfGaussians(conf, scene_extent=1000)
     model.positions = torch.nn.Parameter(torch.arange(18, dtype=torch.float32).reshape(6, 3))
     model.rotation = torch.nn.Parameter(torch.tensor([[1.0, 0, 0, 1]] * 6))
@@ -202,7 +205,7 @@ def test_size_pruning_starts_after_first_tenth(model):
 def test_invalid_scale_fails_before_growth(model):
     config = SimpleNamespace(n_iterations=10, strategy=SimpleNamespace(threshold_scale=0))
     with pytest.raises(ValueError, match="threshold_scale"):
-        TailorStrategy(config, model, ViewCoverage(4, {"frame.png": 1.0}))
+        TailorStrategy(config, model, TrainingCoverage(4, {"frame.png": 1.0}, "scene"))
     assert model.num_gaussians == 6 and model.renderer.growth_stats is None
 
 
@@ -216,7 +219,7 @@ def test_invalid_scale_fails_before_growth(model):
 )
 def test_select_once_and_refine(model, monkeypatch, scores, rows, fallback):
     config = SimpleNamespace(n_iterations=10, strategy=SimpleNamespace(threshold_scale=2.0))
-    coverage = ViewCoverage(6, {"frame.png": 1.0})
+    coverage = TrainingCoverage(6, {"frame.png": 1.0}, "scene")
     strategy = TailorStrategy(config, model, coverage)
     strategy.init_densification_buffer()
     model.setup_optimizer()
@@ -263,3 +266,119 @@ def test_select_once_and_refine(model, monkeypatch, scores, rows, fallback):
         assert model(None, train=True) == len(rows)
     assert model.optimizer.state[model.positions]["step"] == 10
     assert events == (["score", ("rebuild", len(rows))] if len(rows) < 6 else ["score"])
+
+
+def _snapshot(strategy):
+    return deepcopy(
+        {
+            **strategy.model.get_model_parameters(),
+            **strategy.get_strategy_parameters(),
+            "global_step": strategy.completed,
+        }
+    )
+
+
+def _resume(model, coverage, snapshot):
+    resumed = MixtureOfGaussians(model.conf, scene_extent=model.scene_extent)
+    resumed.init_from_checkpoint(snapshot)
+    strategy = TailorStrategy(model.conf, resumed, coverage)
+    strategy.init_densification_buffer(snapshot)
+    return strategy
+
+
+def test_resume_mid_growth(model):
+    model.conf.n_iterations = 120  # First growth event after two updates.
+    coverage = TrainingCoverage(90, {"frame.png": 1.0}, "scene")
+    strategy = TailorStrategy(model.conf, model, coverage)
+    strategy.init_densification_buffer()
+    model.setup_optimizer()
+    model.renderer.growth_stats[:, 0] = 1
+    model.renderer.growth_stats[:, 2] = torch.arange(1, 7)
+    _step(model)
+    strategy.post_optimizer_step(0, model.scene_extent, None)
+    snapshot = _snapshot(strategy)
+    assert snapshot["tailor"]["next_event"] == 2
+    assert snapshot["tailor"]["teacher_scores"] is None
+
+    def grow(current):
+        _step(current.model)
+        assert current.post_optimizer_step(1, model.scene_extent, None)
+        return _snapshot(current)
+
+    expected = grow(strategy)
+    torch.random.default_generator.manual_seed(9)
+    resumed = _resume(model, coverage, snapshot)
+    assert resumed.targets == strategy.targets
+    assert resumed.model.renderer.growth_stats[:, 2].tolist() == [1, 2, 3, 4, 5, 6]
+    actual = grow(resumed)
+    assert actual["tailor"]["row_digest"] == expected["tailor"]["row_digest"]
+    torch.testing.assert_close(actual["optimizer"]["state"], expected["optimizer"]["state"], rtol=0, atol=0)
+
+
+def test_resume_scored_teacher_and_refinement(model, monkeypatch):
+    model.conf.n_iterations = 10
+    coverage = TrainingCoverage(6, {"frame.png": 1.0}, "scene")
+    strategy = TailorStrategy(model.conf, model, coverage)
+    strategy.init_densification_buffer()
+    model.setup_optimizer()
+    scores = torch.tensor([0, 4e-5, 0, 1.5e-5, 3e-5, 0], dtype=torch.float64)
+    monkeypatch.setattr("threedgrut.strategy.tailor.strategy.score_training_views", lambda *args: scores)
+    for step in range(8):
+        _step(model)
+        strategy.post_optimizer_step(step, model.scene_extent, None)
+    teacher = _snapshot(strategy)
+    assert teacher["tailor"]["phase"] == "selection"
+    assert teacher["tailor"]["growth_stats"] is None
+    monkeypatch.setattr(
+        "threedgrut.strategy.tailor.strategy.score_training_views", lambda *args: pytest.fail("rescored")
+    )
+
+    model.conf.strategy.threshold_scale = 2
+    # A real branch loads its own tensors from disk. Adam updates its step tensor in place.
+    resumed = _resume(model, coverage, deepcopy(teacher))
+    resumed.model.renderer.render = lambda model, *args: model.num_gaussians
+    resumed.model.renderer.build_acc = lambda model, rebuild: None
+    assert resumed.model(None, train=False) == 6
+    assert resumed.model(None, train=True) == 2
+    assert torch.equal(resumed.model.positions, model.positions[[1, 4]])
+    _step(resumed.model)
+    resumed.post_optimizer_step(8, model.scene_extent, None)
+    refined = _snapshot(resumed)
+    assert refined["tailor"]["teacher_scores"] is None
+    final = _resume(model, coverage, refined)
+    assert final.selection == SelectionSummary(6, 2, False)
+    assert final.model.num_gaussians == 2
+    assert final.model.renderer.growth_stats is None
+    assert final.teacher_scores is None
+
+    for key, value, error in [
+        ("version", 0, "version|supported"),
+        ("completed", 7, "completed"),
+        ("scene_id", "other", "scene"),
+        ("teacher_scores", scores[:-1], "teacher score"),
+        ("active_sh", 1, "SH"),
+    ]:
+        bad = deepcopy(teacher)
+        bad["tailor"][key] = value
+        with pytest.raises(ValueError, match=error):
+            _resume(model, coverage, bad)
+
+    reordered = deepcopy(teacher)
+    reordered["positions"] = torch.nn.Parameter(reordered["positions"].flip(0))
+    with pytest.raises(ValueError, match="row order"):
+        _resume(model, coverage, reordered)
+    model.conf.n_iterations = 20
+    with pytest.raises(ValueError, match="n_iterations"):
+        _resume(model, coverage, teacher)
+
+
+def test_resume_after_worker_prefetch(model):
+    dataset = list(range(3))
+    coverage = TrainingCoverage(6, {"frame.png": 1.0}, "scene")
+    strategy = TailorStrategy(model.conf, model, coverage)
+    loader = strategy.make_train_dataloader(dataset, {"num_workers": 2, "multiprocessing_context": "spawn"})
+    # Four prefetched batches already cross the epoch boundary. Only two were consumed.
+    uninterrupted = [int(batch.item()) for _ in range(3) for batch in loader]
+    strategy.completed = 2
+    resumed = strategy.make_train_dataloader(dataset, {"num_workers": 0, "shuffle": True})
+    assert [int(batch.item()) for _ in range(2) for batch in resumed] == uninterrupted[2:8]

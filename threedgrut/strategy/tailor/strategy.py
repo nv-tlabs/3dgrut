@@ -21,31 +21,46 @@
 
 """Grow to the coverage budget, score once and refine the surviving Gaussians."""
 
-from dataclasses import dataclass
-
 import torch
 
+from threedgrut.datasets.utils import MultiEpochsDataLoader
 from threedgrut.model.model import MixtureOfGaussians
 from threedgrut.utils.logger import logger
 
+from .checkpoint import SelectionSummary, restore_checkpoint, save_checkpoint
+from .config import TrainingCoverage
 from .growth import GrowthController
 from .rgb_score import score_training_views
 from .selection import select_rows, validate_threshold_scale
-from .view_coverage import ViewCoverage
 
 
-@dataclass(frozen=True)
-class SelectionSummary:
-    teacher_count: int
-    retained_count: int
-    used_fallback: bool
+class _TrainingViews(torch.utils.data.Sampler[int]):
+    """Regenerate each shuffled epoch from its seed, independent of worker prefetch."""
+
+    def __init__(self, size: int, seed: int, completed: int):
+        self.size = size
+        self.seed = seed
+        self.epoch, self.offset = divmod(completed, size)
+
+    def __len__(self):
+        return self.size
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed((self.seed + self.epoch) % 2**64)
+        order = torch.randperm(self.size, generator=generator)
+        offset = self.offset
+        self.epoch += 1
+        self.offset = 0
+        yield from order[offset:].tolist()
 
 
 class TailorStrategy(GrowthController):
-    def __init__(self, config, model: MixtureOfGaussians, coverage: ViewCoverage):
+    def __init__(self, config, model: MixtureOfGaussians, coverage: TrainingCoverage):
         validate_threshold_scale(config.strategy.threshold_scale)
         super().__init__(config, model, coverage.exploration_cap)
         self.coverage = coverage
+        self.completed = 0
+        self.view_seed = torch.initial_seed()
         self.teacher_scores: torch.Tensor | None = None
         self.selection: SelectionSummary | None = None
         logger.info(
@@ -55,9 +70,26 @@ class TailorStrategy(GrowthController):
             f"threshold_scale={config.strategy.threshold_scale}"
         )
 
+    def make_train_dataloader(self, dataset, kwargs):
+        # The sampler may be several batches ahead. Only completed updates count as consumed.
+        sampler = _TrainingViews(len(dataset), self.view_seed, self.completed)
+        generator = torch.Generator().manual_seed(self.view_seed)
+        return MultiEpochsDataLoader(dataset, **dict(kwargs, shuffle=False, sampler=sampler, generator=generator))
+
+    def init_densification_buffer(self, checkpoint=None):
+        if checkpoint is None:
+            super().init_densification_buffer()
+            self.initial_count = self.model.num_gaussians
+        else:
+            restore_checkpoint(self, checkpoint)
+
+    def get_strategy_parameters(self) -> dict:
+        return {"tailor": save_checkpoint(self)}
+
     @torch.no_grad()
     def _post_optimizer_step(self, step: int, scene_extent: float, train_dataset, batch=None, writer=None) -> bool:
         update = step + 1
+        self.completed = update
         if update < self.consolidation_update:
             return super()._post_optimizer_step(step, scene_extent, train_dataset, batch, writer)
         if update == self.consolidation_update and self.teacher_scores is None and self.selection is None:

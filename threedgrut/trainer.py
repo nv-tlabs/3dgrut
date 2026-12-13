@@ -228,11 +228,14 @@ class Trainer3DGRUT:
             }
         )
 
-        train_dataloader = MultiEpochsDataLoader(train_dataset, **train_dataloader_kwargs)
+        if is_tailor:
+            # MultiEpochsDataLoader starts prefetching immediately. Restore the view cursor first.
+            self._tailor_loader_kwargs = train_dataloader_kwargs
+        else:
+            self.train_dataloader = MultiEpochsDataLoader(train_dataset, **train_dataloader_kwargs)
         val_dataloader = torch.utils.data.DataLoader(val_dataset, **val_dataloader_kwargs)
 
         self.train_dataset = train_dataset
-        self.train_dataloader = train_dataloader
         self.val_dataset = val_dataset
         self.val_dataloader = val_dataloader
 
@@ -421,6 +424,8 @@ class Trainer3DGRUT:
             global_step = 0
 
         self.global_step = global_step
+        if conf.strategy.method == "TailorStrategy":
+            self.train_dataloader = self.strategy.make_train_dataloader(train_dataset, self._tailor_loader_kwargs)
         self.n_epochs = int((conf.n_iterations + len(train_dataset) - 1) / len(train_dataset))
 
     def init_gui(
@@ -1251,7 +1256,13 @@ class Trainer3DGRUT:
                 for sched in self.post_processing_schedulers:
                     sched.step()
 
-        # Post backward strategy step
+        # A strategy scoring the model here must see the same SH degree as the checkpoint.
+        if self.model.progressive_training and check_step_condition(
+            global_step, 0, 1e6, self.model.feature_dim_increase_interval
+        ):
+            self.model.increase_num_active_features()
+
+        # Post optimizer strategy step
         with torch.cuda.nvtx.range(f"train_{global_step}_post_opt_step"):
             scene_updated = self.strategy.post_optimizer_step(
                 step=global_step,
@@ -1260,12 +1271,6 @@ class Trainer3DGRUT:
                 batch=gpu_batch,
                 writer=self.tracking.writer,
             )
-
-        # Update the SH if required
-        if self.model.progressive_training and check_step_condition(
-            global_step, 0, 1e6, self.model.feature_dim_increase_interval
-        ):
-            self.model.increase_num_active_features()
 
         # Update the BVH if required
         if scene_updated or (
@@ -1429,6 +1434,9 @@ class Trainer3DGRUT:
         logger.start_progress(task_name="Training", total_steps=conf.n_iterations, color="spring_green1")
 
         for epoch_idx in range(self.n_epochs):
+            # On resume the remaining updates can finish before the last scheduled epoch.
+            if self.global_step >= conf.n_iterations:
+                break
             self.run_train_pass(conf)
 
         logger.end_progress(task_name="Training")
