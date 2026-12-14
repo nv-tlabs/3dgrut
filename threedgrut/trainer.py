@@ -231,6 +231,8 @@ class Trainer3DGRUT:
         if is_tailor:
             # MultiEpochsDataLoader starts prefetching immediately. Restore the view cursor first.
             self._tailor_loader_kwargs = train_dataloader_kwargs
+            # Restarting validation workers on resume should not advance the CPU RNG used for pruning.
+            val_dataloader_kwargs["generator"] = torch.Generator().manual_seed(torch.initial_seed())
         else:
             self.train_dataloader = MultiEpochsDataLoader(train_dataset, **train_dataloader_kwargs)
         val_dataloader = torch.utils.data.DataLoader(val_dataset, **val_dataloader_kwargs)

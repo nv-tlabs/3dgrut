@@ -16,6 +16,7 @@
 from pathlib import Path
 
 import pytest
+import torch
 from hydra import compose, initialize_config_dir
 
 from threedgrut.strategy.tailor.config import validate_config
@@ -37,6 +38,20 @@ def test_tailor_is_opt_in():
 
 def test_model_can_clamp_sh_degree():
     validate_config(_config("strategy=tailor", "render.particle_radiance_sph_degree=2"))
+
+
+def test_validation_loader_preserves_pruning_rng(monkeypatch):
+    from threedgrut.trainer import Trainer3DGRUT
+
+    monkeypatch.setattr("threedgrut.datasets.make", lambda **kwargs: ([0], [0]))
+    monkeypatch.setattr("threedgrut.strategy.tailor.config.prepare_coverage", lambda dataset: None)
+    trainer = Trainer3DGRUT.__new__(Trainer3DGRUT)
+    trainer.init_dataloaders(_config("strategy=tailor", "num_workers=0"))
+
+    # Even a single-process iterator draws a base seed on its first validation pass.
+    before = torch.get_rng_state()
+    next(iter(trainer.val_dataloader))
+    assert torch.equal(torch.get_rng_state(), before)
 
 
 @pytest.mark.parametrize(
