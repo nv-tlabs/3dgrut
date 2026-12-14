@@ -62,20 +62,32 @@ def estimate_normalizing_transform(poses: np.ndarray) -> np.ndarray:
     # Target down direction (world Y-axis)
     target_down = np.array([0, 1, 0])
 
-    # Compute rotation to align avg_down with target_down
-    # Using cross product and Rodrigues' rotation formula
+    # Compute rotation to align avg_down with target_down using Rodrigues' rotation formula,
+    #   R = I + sin(theta) [u]_x + (1 - cos(theta)) [u]_x^2,
+    # with axis u = (avg_down x target_down) / |avg_down x target_down|,
+    # sin(theta) = |avg_down x target_down| and cos(theta) = avg_down . target_down.
+    # All coefficients stay O(1). Formulations that divide by 1 + cos(theta) or by
+    # |avg_down x target_down|^2 lose precision to cancellation for float32 poses close to -Y
+    # (there 1 + cos(theta) is ~1e-6, below float32 resolution), and can scale exported geometry.
     v = np.cross(avg_down, target_down)
     s = np.linalg.norm(v)
     c = np.dot(avg_down, target_down)
 
-    if s < 1e-6:  # Vectors are already aligned
+    if s > 0:
+        # Unit axis keeps the cross-product direction, so the rotation is continuous as
+        # avg_down approaches -target_down; only the exactly singular case below needs an
+        # arbitrary perpendicular axis.
+        u = v / s
+        ux = np.array([[0, -u[2], u[1]], [u[2], 0, -u[0]], [-u[1], u[0], 0]])
+        rotation_matrix = np.eye(3) + s * ux + (1 - c) * (ux @ ux)
+    elif c > 0:  # avg_down is already aligned with target_down
         rotation_matrix = np.eye(3)
-    else:
-        # Skew-symmetric matrix
-        vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-
-        # Rodrigues' rotation formula
-        rotation_matrix = np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+    else:  # avg_down is exactly anti-parallel: a pi rotation about any perpendicular axis works
+        axis = np.cross(avg_down, [1.0, 0.0, 0.0])
+        if np.linalg.norm(axis) < 0.5:
+            axis = np.cross(avg_down, [0.0, 0.0, 1.0])
+        axis = axis / np.linalg.norm(axis)
+        rotation_matrix = 2.0 * np.outer(axis, axis) - np.eye(3)
 
     # Create 4x4 transformation matrix
     transform = np.eye(4)
