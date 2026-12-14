@@ -123,6 +123,27 @@ def test_growth_stats(scene):
         torch.testing.assert_close(stats, before, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("previous_view", [False, True])
+def test_empty_projection_backward(scene, previous_view):
+    model, batch = scene
+    if previous_view:
+        assert model(batch)["hits_count"].any()
+
+    # Move the camera past every Gaussian, with or without an existing tile list.
+    batch.T_to_world[0, 2, 3] = 4.0
+    stats = torch.ones_like(model.positions)
+    model.renderer.growth_stats = stats
+    empty = model(batch, train=True)
+    assert not empty["hits_count"].any()
+    empty["pred_features"].sum().backward()
+    assert all(not param.grad.any() for param in model.parameters())
+    assert (stats == 1).all()
+
+    batch.T_to_world[0, 2, 3] = 0.0
+    model(batch, train=True)["pred_features"].sum().backward()
+    assert model.density.grad.any()
+
+
 def test_stale_particle_count(scene):
     model, batch = scene
     model.renderer.growth_stats = torch.zeros(model.num_gaussians - 1, 3, device="cuda")

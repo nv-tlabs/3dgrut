@@ -99,6 +99,7 @@ inline uint32_t higherMsb(uint32_t n) {
 // TODO : per-stream n context cache
 struct GUTRenderer::GutRenderForwardContext {
     cudaStream_t cudaStream;
+    bool hasTileIntersections = false;
 
     GutRenderForwardContext(cudaStream_t iCudaStream)
         : cudaStream(iCudaStream) {
@@ -323,7 +324,8 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
         m_logger);
     cudaStreamSynchronize(cudaStream);
 
-    if (numParticleTileIntersections == 0) {
+    m_forwardContext->hasTileIntersections = numParticleTileIntersections != 0;
+    if (!m_forwardContext->hasTileIntersections) {
         return Status();
     }
 
@@ -456,6 +458,11 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
         RETURN_ERROR(m_logger, ErrorCode::BadInput,
                      "[GUTRenderer] cannot render backward, invalid forward context on device %d, cudaStream = %p.",
                      cudaDeviceIndex, cudaStream);
+    }
+
+    // An empty forward skips tile sorting. Leave the zeroed gradients and accumulated growth stats untouched.
+    if (!m_forwardContext->hasTileIntersections) {
+        return Status();
     }
 
     DeviceLaunchesLogger deviceLaunchesLogger(m_logger, cudaDeviceIndex, reinterpret_cast<uint64_t>(cudaStream));
