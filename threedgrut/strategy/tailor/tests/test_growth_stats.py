@@ -144,6 +144,19 @@ def test_empty_projection_backward(scene, previous_view):
     assert model.density.grad.any()
 
 
+def test_backward_without_forward_context(scene, monkeypatch):
+    from threedgut_tracer import Tracer
+
+    model, batch = scene
+    model.renderer.growth_stats = torch.zeros_like(model.positions)
+    # Route backward to a fresh renderer that has no saved forward context.
+    fresh = Tracer(model.conf).tracer_wrapper
+    monkeypatch.setattr(type(fresh), "trace_bwd", fresh.trace_bwd)
+    loss = model(batch, train=True)["pred_features"].sum()
+    with pytest.raises(RuntimeError, match="3DGUT backward failed"):
+        loss.backward()
+
+
 def test_stale_particle_count(scene):
     model, batch = scene
     model.renderer.growth_stats = torch.zeros(model.num_gaussians - 1, 3, device="cuda")

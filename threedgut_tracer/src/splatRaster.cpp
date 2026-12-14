@@ -270,6 +270,7 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
         timer->stop();
     }
 
+    TORCH_CHECK(THREEDGUT_SUCCESS(status), "3DGUT forward failed: ", Status::message(status));
     return std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(rayRadianceDensity, rayHitDistance, rayHitCount, particleVisibility);
 }
 
@@ -371,6 +372,7 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
         timer->stop();
     }
 
+    TORCH_CHECK(THREEDGUT_SUCCESS(status), "3DGUT backward failed: ", Status::message(status));
     return std::tuple<torch::Tensor, torch::Tensor>(particleDensityGradient, particleRadianceGradient);
 }
 
