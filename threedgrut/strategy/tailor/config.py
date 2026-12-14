@@ -44,6 +44,7 @@ def validate_config(conf: DictConfig) -> None:
         "model.density_activation": "sigmoid",
         "model.background.name": "background-color",
         "optimizer.type": "adam",
+        "render.particle_feature_half": False,
         "render.feature_output_half": False,
         "render.splat.k_buffer_size": 0,
         "render.splat.global_z_order": True,
@@ -53,6 +54,14 @@ def validate_config(conf: DictConfig) -> None:
         value = OmegaConf.select(conf, name)
         if value != expected:
             raise ValueError(f"Tailor requires {name}={expected!r}, got {value!r}")
+    # The renderer's SH degree sets the row stride. The model clamps larger degrees to match.
+    model_degree = conf.model.progressive_training.max_n_features
+    render_degree = conf.render.particle_radiance_sph_degree
+    if model_degree < render_degree:
+        raise ValueError(
+            f"Tailor requires model.progressive_training.max_n_features ({model_degree}) to be at least "
+            f"render.particle_radiance_sph_degree ({render_degree})"
+        )
     if conf.model.background.color not in ("black", "white"):
         raise ValueError("Tailor requires model.background.color=black or white")
     if conf.post_processing.method is not None:

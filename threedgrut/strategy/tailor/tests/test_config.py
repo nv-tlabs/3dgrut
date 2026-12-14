@@ -35,6 +35,10 @@ def test_tailor_is_opt_in():
     validate_config(_config("strategy=tailor", "strategy.threshold_scale=2", "model.background.color=white"))
 
 
+def test_model_can_clamp_sh_degree():
+    validate_config(_config("strategy=tailor", "render.particle_radiance_sph_degree=2"))
+
+
 @pytest.mark.parametrize(
     "override",
     [
@@ -46,7 +50,9 @@ def test_tailor_is_opt_in():
         "model.background.color=random",
         "optimizer.type=selective_adam",
         "post_processing.method=ppisp",
+        "render.particle_feature_half=true",
         "render.feature_output_half=true",
+        "model.progressive_training.max_n_features=2",
         "render.splat.k_buffer_size=4",
         "render.splat.global_z_order=false",
         "render.splat.fine_grained_load_balancing=true",
