@@ -202,6 +202,20 @@ def test_size_pruning_starts_after_first_tenth(model):
     assert model.renderer.growth_stats.count_nonzero() == 0
 
 
+def test_release_cache_only_after_resize(model, monkeypatch):
+    # The first growth target stays at six rows. The second adds one.
+    model.conf.n_iterations = 4
+    coverage = TrainingCoverage(7, {"frame.png": 1.0}, "scene")
+    strategy = TailorStrategy(model.conf, model, coverage)
+    strategy.init_densification_buffer()
+    releases = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: releases.append(model.num_gaussians))
+
+    assert not strategy.post_optimizer_step(0, model.scene_extent, None)
+    assert strategy.post_optimizer_step(1, model.scene_extent, None)
+    assert releases == [7]
+
+
 def test_invalid_scale_fails_before_growth(model):
     config = SimpleNamespace(n_iterations=10, strategy=SimpleNamespace(threshold_scale=0))
     with pytest.raises(ValueError, match="threshold_scale"):

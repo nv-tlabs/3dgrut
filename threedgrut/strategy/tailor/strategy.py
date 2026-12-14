@@ -91,7 +91,11 @@ class TailorStrategy(GrowthController):
         update = step + 1
         self.completed = update
         if update < self.consolidation_update:
-            return super()._post_optimizer_step(step, scene_extent, train_dataset, batch, writer)
+            changed = super()._post_optimizer_step(step, scene_extent, train_dataset, batch, writer)
+            if changed:
+                # Successive resizes leave cached blocks too small for the next set of parameters and Adam moments.
+                torch.cuda.empty_cache()
+            return changed
         if update == self.consolidation_update and self.teacher_scores is None and self.selection is None:
             scores = score_training_views(self.model, train_dataset, self.coverage.weights_by_filename)
             self._prepare_selection(scores)
