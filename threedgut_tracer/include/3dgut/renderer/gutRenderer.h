@@ -81,7 +81,9 @@ public:
                          int* particlesVisibilityCudaPtr,
                          Parameters& parameters,
                          int cudaDeviceIndex,
-                         cudaStream_t cudaStream);
+                         cudaStream_t cudaStream,
+                         double* rgbScores    = nullptr,
+                         bool whiteBackground = false);
 
     Status renderBackward(const RenderParameters& params,
                           const tcnn::vec3* sensorRayOriginCudaPtr,
@@ -92,6 +94,7 @@ public:
                           const float* featureDensityGradientCudaPtr,
                           tcnn::vec3* worldRayOriginGradientCudaPtr,
                           tcnn::vec3* worldRayDirectionGradientCudaPtr,
+                          float* growthStats,
                           Parameters& parameters,
                           int cudaDeviceIndex,
                           cudaStream_t cudaStream);

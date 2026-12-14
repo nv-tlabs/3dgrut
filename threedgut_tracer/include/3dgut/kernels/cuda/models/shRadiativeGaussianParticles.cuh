@@ -463,7 +463,7 @@ struct ShRadiativeGaussianVolumetricFeaturesParticles : Params, public ExtParams
     }
 
     template <bool PerRayRadiance>
-    __forceinline__ __device__ void processHitBwd(const tcnn::vec3& rayOrigin,
+    __forceinline__ __device__ bool processHitBwd(const tcnn::vec3& rayOrigin,
                                                   const tcnn::vec3& rayDirection,
                                                   uint32_t particleIdx,
                                                   const DensityRawParameters& densityRawParameters,
@@ -480,7 +480,7 @@ struct ShRadiativeGaussianVolumetricFeaturesParticles : Params, public ExtParams
                                                   float hitTBackward,
                                                   float hitTGradient) const {
 
-        threedgut::processHitBwd<ExtParams::KernelDegree, false, PerRayRadiance>(
+        return threedgut::processHitBwd<ExtParams::KernelDegree, false, PerRayRadiance>(
             reinterpret_cast<const float3&>(rayOrigin),
             reinterpret_cast<const float3&>(rayDirection),
             particleIdx,
@@ -531,12 +531,25 @@ struct ShRadiativeGaussianVolumetricFeaturesParticles : Params, public ExtParams
         }
     }
 
-    template <bool synchedThread = true>
-    __forceinline__ __device__ void processHitBwdUpdateDensityGradient(uint32_t particleIdx, DensityRawParameters& densityRawParameters, uint32_t tileThreadIdx) {
+    template <bool CollectGrowthStats, bool synchedThread = true>
+    __forceinline__ __device__ void processHitBwdUpdateDensityGradient(
+        uint32_t particleIdx, DensityRawParameters& densityRawParameters, uint32_t tileThreadIdx, bool hit, float3* growthStats) {
         if constexpr (synchedThread) {
+            // get_density() already applied the activation. Keep the loss's full-frame reduction
+            // and square each pixel's derivative before the warp sums it. Misses have zero gradient.
+            float squared = 0.f;
+            unsigned hits = 0;
+            if constexpr (CollectGrowthStats) {
+                squared = densityRawParameters.density * densityRawParameters.density;
+                hits    = __ballot_sync(0xffffffff, hit);
+            }
+
             // Perform warp reduction
 #pragma unroll
             for (int mask = 1; mask < warpSize; mask *= 2) {
+                if constexpr (CollectGrowthStats) {
+                    squared += __shfl_xor_sync(0xffffffff, squared, mask);
+                }
                 densityRawParameters.position.x += __shfl_xor_sync(0xffffffff, densityRawParameters.position.x, mask);
                 densityRawParameters.position.y += __shfl_xor_sync(0xffffffff, densityRawParameters.position.y, mask);
                 densityRawParameters.position.z += __shfl_xor_sync(0xffffffff, densityRawParameters.position.z, mask);
@@ -552,6 +565,13 @@ struct ShRadiativeGaussianVolumetricFeaturesParticles : Params, public ExtParams
 
             // First thread in the warp performs the atomic add
             if ((tileThreadIdx & (warpSize - 1)) == 0) {
+                if constexpr (CollectGrowthStats) {
+                    if (hits) {
+                        atomicAdd(&growthStats[particleIdx].x, float(__popc(hits)));
+                        atomicAdd(&growthStats[particleIdx].y, densityRawParameters.density);
+                        atomicAdd(&growthStats[particleIdx].z, squared);
+                    }
+                }
                 atomicAdd(&m_densityRawParameters.gradPtr[particleIdx].position.x, densityRawParameters.position.x);
                 atomicAdd(&m_densityRawParameters.gradPtr[particleIdx].position.y, densityRawParameters.position.y);
                 atomicAdd(&m_densityRawParameters.gradPtr[particleIdx].position.z, densityRawParameters.position.z);

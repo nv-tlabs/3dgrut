@@ -191,7 +191,9 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
                    TTimestamp startTimestamp,
                    TTimestamp endTimestamp,
                    torch::Tensor sensorsStartPose,
-                   torch::Tensor sensorsEndPose) {
+                   torch::Tensor sensorsEndPose,
+                   std::optional<torch::Tensor> rgbScores,
+                   bool whiteBackground) {
 
     const int cudaDeviceIndex = rayOrigin.get_device();
     cudaStream_t cudaStream   = at::cuda::getCurrentCUDAStream(cudaDeviceIndex);
@@ -200,6 +202,15 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
     const int height = rayOrigin.size(1);
 
     const uint32_t numParticles = particleDensity.size(0);
+
+    if (rgbScores) {
+        TORCH_CHECK(FEATURE_TRANSFORM_TYPE == 0 && !FEATURE_OUTPUT_HALF && GAUSSIAN_K_BUFFER_SIZE == 0 && GAUSSIAN_GLOBAL_Z_ORDER && !FINE_GRAINED_LOAD_BALANCING,
+                    "RGB removal scores require SH, float32 output and default 3DGUT splat ordering.");
+        TORCH_CHECK(rgbScores->is_cuda() && rgbScores->device() == particleDensity.device() &&
+                        rgbScores->scalar_type() == torch::kFloat64 && rgbScores->is_contiguous() &&
+                        rgbScores->dim() == 1 && rgbScores->size(0) == numParticles && !rgbScores->requires_grad(),
+                    "Expected a detached, contiguous float64 rgb_scores tensor of shape [N] on the particle device.");
+    }
 
     const torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
     // Feature output dtype: fp16 halves memory bandwidth for NHT feature buffers
@@ -249,7 +260,9 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
         reinterpret_cast<int*>(voidDataPtr(particleVisibility)),
         m_parameters,
         cudaDeviceIndex,
-        cudaStream);
+        cudaStream,
+        rgbScores ? rgbScores->data_ptr<double>() : nullptr,
+        whiteBackground);
 
     CUDA_CHECK_LAST(m_logger);
 
@@ -257,6 +270,7 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
         timer->stop();
     }
 
+    TORCH_CHECK(THREEDGUT_SUCCESS(status), "3DGUT forward failed: ", Status::message(status));
     return std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>(rayRadianceDensity, rayHitDistance, rayHitCount, particleVisibility);
 }
 
@@ -276,7 +290,8 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
                       torch::Tensor rayRadianceDensity,
                       torch::Tensor rayRadianceDensityGradient,
                       torch::Tensor rayHitDistance,
-                      torch::Tensor rayHitDistanceGradient) {
+                      torch::Tensor rayHitDistanceGradient,
+                      const std::optional<torch::Tensor>& growthStats) {
 
     const int cudaDeviceIndex = rayOrigin.get_device();
     cudaStream_t cudaStream   = at::cuda::getCurrentCUDAStream(cudaDeviceIndex);
@@ -285,6 +300,16 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
     const int height = rayOrigin.size(1);
 
     const uint32_t numParticles = particleDensity.size(0);
+
+    if (growthStats) {
+        TORCH_CHECK(FEATURE_TRANSFORM_TYPE == 0 && GAUSSIAN_K_BUFFER_SIZE == 0 && GAUSSIAN_GLOBAL_Z_ORDER && !FINE_GRAINED_LOAD_BALANCING,
+                    "Growth statistics require SH features and default 3DGUT splat ordering.");
+        TORCH_CHECK(growthStats->is_cuda() && growthStats->device() == particleDensity.device() &&
+                        growthStats->scalar_type() == torch::kFloat32 && growthStats->is_contiguous() &&
+                        growthStats->dim() == 2 && growthStats->size(0) == numParticles && growthStats->size(1) == 3 &&
+                        !growthStats->requires_grad(),
+                    "Expected a detached, contiguous float32 growth_stats tensor of shape [N, 3] on the particle device.");
+    }
 
     const torch::TensorOptions opts = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
 
@@ -338,6 +363,7 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
         reinterpret_cast<const float*>(voidDataPtr(rayRadianceDensityGradient)),
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayOriginGradient)) : nullptr,
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayDirectionGradient)) : nullptr,
+        growthStats ? growthStats->data_ptr<float>() : nullptr,
         m_parameters, cudaDeviceIndex, cudaStream);
 
     CUDA_CHECK_LAST(m_logger);
@@ -346,6 +372,7 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
         timer->stop();
     }
 
+    TORCH_CHECK(THREEDGUT_SUCCESS(status), "3DGUT backward failed: ", Status::message(status));
     return std::tuple<torch::Tensor, torch::Tensor>(particleDensityGradient, particleRadianceGradient);
 }
 

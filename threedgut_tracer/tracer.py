@@ -155,6 +155,10 @@ class SensorPose3DModel:
 
 
 class Tracer:
+    @staticmethod
+    def _pack_density(positions, densities, rotations, scales):
+        return torch.cat((positions, densities, rotations, scales, torch.zeros_like(densities)), dim=1).contiguous()
+
     class _Autograd(torch.autograd.Function):
         @staticmethod
         def forward(
@@ -171,10 +175,9 @@ class Tracer:
             mog_sph,
             sensor_params,
             sensor_poses,
+            growth_stats=None,
         ):
-            particle_density = torch.concat(
-                [mog_pos, mog_dns, mog_rot, mog_scl, torch.zeros_like(mog_dns)], dim=1
-            ).contiguous()
+            particle_density = Tracer._pack_density(mog_pos, mog_dns, mog_rot, mog_scl)
             particle_features = mog_sph.contiguous()
 
             ray_time = (
@@ -207,6 +210,7 @@ class Tracer:
                 ray_hit_distance,
                 particle_density,
                 particle_features,
+                growth_stats,
             )
 
             ctx.frame_id = frame_id
@@ -238,13 +242,16 @@ class Tracer:
                 ray_hit_distance,
                 particle_density,
                 particle_features,
-            ) = ctx.saved_variables
+                growth_stats,
+            ) = ctx.saved_tensors
 
             frame_id = ctx.frame_id
             n_active_features = ctx.n_active_features
             sensor_params = ctx.sensor_params
             sensor_poses = ctx.sensor_poses
 
+            # Keep ordinary renders compatible with the original extension.
+            stats_args = () if growth_stats is None else (growth_stats,)
             particle_density_grd, particle_features_grd = ctx.tracer_wrapper.trace_bwd(
                 frame_id,
                 n_active_features,
@@ -262,6 +269,7 @@ class Tracer:
                 ray_features_density_grd,
                 ray_hit_distance,
                 ray_hit_distance_grd,
+                *stats_args,
             )
 
             mog_pos_grd, mog_dns_grd, mog_rot_grd, mog_scl_grd, _ = torch.split(
@@ -282,11 +290,15 @@ class Tracer:
                 mog_sph_grd.contiguous(),
                 None,  # sensor_params
                 None,  # sensor_poses
+                None,  # growth_stats
             )
 
     def __init__(self, conf):
         self.device = "cuda"
         self.conf = conf
+        # During growth the strategy owns a zero-initialized [N, 3] buffer.
+        # Backward adds pixel count, sum(dL/density) and sum((dL/density)^2) to each row.
+        self.growth_stats: torch.Tensor | None = None
 
         torch.zeros(1, device=self.device)  # Create a dummy tensor to force cuda context init
         load_3dgut_plugin(conf)
@@ -299,6 +311,36 @@ class Tracer:
 
     def build_acc(self, gaussians, rebuild=True):
         pass  # no-op for 3DGUT
+
+    @torch.no_grad()
+    def rgb_removal_scorer(self, gaussians, white_background: bool):
+        """Pack a frozen SH model once and return a per-view squared RGB error function."""
+        density = self._pack_density(
+            gaussians.positions, gaussians.get_density(), gaussians.get_rotation(), gaussians.get_scale()
+        )
+        features = gaussians.get_features().contiguous()
+        degree = gaussians.n_active_features
+
+        def score_view(batch: Batch) -> torch.Tensor:
+            sensor, poses = self.__create_camera_parameters(batch)
+            scores = density.new_zeros(len(density), dtype=torch.float64)
+            self.tracer_wrapper.trace(
+                0,
+                degree,
+                density,
+                features,
+                batch.rays_ori.contiguous(),
+                batch.rays_dir.contiguous(),
+                torch.full_like(batch.rays_ori[..., :1], poses.timestamps_us[0], dtype=torch.long),
+                sensor,
+                *poses.timestamps_us,
+                *poses.T_world_sensors,
+                rgb_scores=scores,
+                white_background=white_background,
+            )
+            return scores
+
+        return score_view
 
     def render(self, gaussians, gpu_batch: Batch, train=False, frame_id=0):
         rays_o = gpu_batch.rays_ori
@@ -326,6 +368,7 @@ class Tracer:
                 gaussians.get_features().contiguous(),
                 sensor,
                 poses,
+                self.growth_stats if train else None,
             )
 
             # pred_features_alpha is [..., RAY_FEATURE_DIM + 1]: features (fp32) + density

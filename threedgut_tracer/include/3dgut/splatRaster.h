@@ -22,6 +22,7 @@
 #include <pybind11_json/pybind11_json.hpp>
 
 #include <deque>
+#include <optional>
 #include <string>
 
 using TTimestamp = int64_t;
@@ -62,7 +63,9 @@ public:
           TTimestamp startTimestamp,
           TTimestamp endTimestamp,
           torch::Tensor sensorsStartPose,
-          torch::Tensor sensorsEndPose);
+          torch::Tensor sensorsEndPose,
+          std::optional<torch::Tensor> rgbScores = std::nullopt,
+          bool whiteBackground                   = false);
 
     std::tuple<torch::Tensor, torch::Tensor>
     traceBwd(uint32_t frameNumber, int numActiveFeatures,
@@ -83,7 +86,8 @@ public:
              torch::Tensor rayRadianceDensity,
              torch::Tensor rayRadianceDensityGradient,
              torch::Tensor rayHitDistance,
-             torch::Tensor rayHitDistanceGradient);
+             torch::Tensor rayHitDistanceGradient,
+             const std::optional<torch::Tensor>& growthStats = std::nullopt);
 
     std::map<std::string, float>
     collectTimes();

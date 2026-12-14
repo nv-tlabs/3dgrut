@@ -482,7 +482,7 @@ __device__ inline bool intersectInstanceParticle(
 }
 
 template <int ParticleKernelDegree = 4, bool SurfelPrimitive = false, bool PerRayRadiance = true>
-__device__ inline void processHitBwd(
+__device__ inline bool processHitBwd(
     const float3& rayOrigin,
     const float3& rayDirection,
     uint32_t particleIdx,
@@ -747,7 +747,9 @@ __device__ inline void processHitBwd(
         particleDensityGradPtr->quaternion.w = grotGrdPoscr.w + grotGrdRayDirR.w;
 
         transmittance = nextTransmit;
+        return true;
     }
+    return false;
 }
 
 } // namespace threedgut

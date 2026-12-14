@@ -225,7 +225,7 @@ struct GUTKBufferRenderer : Params {
         }
     }
 
-    template <typename TRay>
+    template <bool CollectGrowthStats = false, typename TRay>
     static inline __device__ void eval(const threedgut::RenderParameters& params,
                                        TRay& ray,
                                        const tcnn::uvec2* __restrict__ sortedTileRangeIndicesPtr,
@@ -239,7 +239,8 @@ struct GUTKBufferRenderer : Params {
                                        tcnn::vec4* __restrict__ /*particlesProjectedConicOpacityGradPtr*/ = nullptr,
                                        float* __restrict__ /*particlesGlobalDepthGradPtr*/                = nullptr,
                                        float* __restrict__ particlesPrecomputedFeaturesGradPtr            = nullptr,
-                                       threedgut::MemoryHandles parametersGradient                        = {}) {
+                                       threedgut::MemoryHandles parametersGradient                        = {},
+                                       float3* __restrict__ growthStats                                   = nullptr) {
 
         using namespace threedgut;
 
@@ -262,8 +263,8 @@ struct GUTKBufferRenderer : Params {
         }
 
         if constexpr (Backward && (Params::KHitBufferSize == 0)) {
-            evalBackwardNoKBuffer(ray, particles, tileParticleRangeIndices, tileNumBlocksToProcess, tileNumParticlesToProcess, tileThreadIdx,
-                                  sortedTileParticleIdxPtr, particleFeaturesBuffer, particleFeaturesGradientBuffer);
+            evalBackwardNoKBuffer<CollectGrowthStats>(ray, particles, tileParticleRangeIndices, tileNumBlocksToProcess, tileNumParticlesToProcess, tileThreadIdx,
+                                                      sortedTileParticleIdxPtr, particleFeaturesBuffer, particleFeaturesGradientBuffer, growthStats);
         } else {
             evalKBuffer(ray, particles, tileParticleRangeIndices, tileNumBlocksToProcess, tileNumParticlesToProcess, tileThreadIdx,
                         sortedTileParticleIdxPtr, particleFeaturesBuffer, particleFeaturesGradientBuffer);
@@ -529,7 +530,7 @@ struct GUTKBufferRenderer : Params {
         }
     }
 
-    template <typename TRay>
+    template <bool CollectGrowthStats, typename TRay>
     static inline __device__ void evalBackwardNoKBuffer(TRay& ray,
                                                         Particles& particles,
                                                         const tcnn::uvec2& tileParticleRangeIndices,
@@ -538,7 +539,8 @@ struct GUTKBufferRenderer : Params {
                                                         const uint32_t tileThreadIdx,
                                                         const uint32_t* __restrict__ sortedTileParticleIdxPtr,
                                                         const TFeaturesVec* __restrict__ particleFeaturesBuffer,
-                                                        TFeaturesVec* __restrict__ particleFeaturesGradientBuffer) {
+                                                        TFeaturesVec* __restrict__ particleFeaturesGradientBuffer,
+                                                        float3* __restrict__ growthStats) {
         static_assert(Backward && (Params::KHitBufferSize == 0), "Optimized path for backward pass with no KBuffer");
 
         using namespace threedgut;
@@ -686,8 +688,9 @@ struct GUTKBufferRenderer : Params {
 
                     TFeaturesVec featuresGrad = TFeaturesVec::zero();
 
+                    bool hit = false;
                     if (ray.isAlive()) {
-                        particles.processHitBwd<false>(
+                        hit = particles.template processHitBwd<false>(
                             ray.origin,
                             ray.direction,
                             particleData.idx,
@@ -711,7 +714,8 @@ struct GUTKBufferRenderer : Params {
 
                     particles.processHitBwdUpdateFeaturesGradient(particleData.idx, featuresGrad,
                                                                   particleFeaturesGradientBuffer, tileThreadIdx);
-                    particles.processHitBwdUpdateDensityGradient(particleData.idx, densityRawParametersGrad, tileThreadIdx);
+                    particles.template processHitBwdUpdateDensityGradient<CollectGrowthStats>(
+                        particleData.idx, densityRawParametersGrad, tileThreadIdx, hit, growthStats);
                 }
             }
         }

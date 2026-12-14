@@ -276,15 +276,17 @@ def read_next_bytes(fid, num_bytes, format_char_sequence, endian_character="<"):
     return struct.unpack(endian_character + format_char_sequence, data)
 
 
-def read_colmap_points3D_text(path):
+def read_colmap_points3D_text(path, *, return_ids=False):
     """
     Read points3D.txt file from COLMAP output.
     Returns numpy arrays of xyz coordinates, RGB values, and reprojection errors.
+    With return_ids=True, also return the COLMAP point IDs in the same row order.
     """
     # Pre-allocate lists for data
     xyzs = []
     rgbs = []
     errors = []
+    point_ids = [] if return_ids else None
 
     # Single file read
     with open(path, "r") as fid:
@@ -296,24 +298,31 @@ def read_colmap_points3D_text(path):
                 xyzs.append([float(x) for x in elems[1:4]])
                 rgbs.append([int(x) for x in elems[4:7]])
                 errors.append(float(elems[7]))
+                if point_ids is not None:
+                    point_ids.append(int(elems[0]))
 
     # Convert lists to numpy arrays all at once
-    return (
+    result = (
         np.array(xyzs, dtype=np.float64),
         np.array(rgbs, dtype=np.int32),
         np.array(errors, dtype=np.float64).reshape(-1, 1),
     )
+    if point_ids is not None:
+        return (*result, np.asarray(point_ids, dtype=np.uint64))
+    return result
 
 
-def read_colmap_points3D_binary(path_to_model_file):
+def read_colmap_points3D_binary(path_to_model_file, *, return_ids=False):
     """
     Read points3D.bin file from COLMAP output.
     Returns numpy arrays of xyz coordinates, RGB values, and reprojection errors.
+    With return_ids=True, also return the COLMAP point IDs in the same row order.
     """
     # Pre-allocate lists for data
     xyzs = []
     rgbs = []
     errors = []
+    point_ids = [] if return_ids else None
 
     with open(path_to_model_file, "rb") as fid:
         num_points = read_next_bytes(fid, 8, "Q")[0]
@@ -325,17 +334,22 @@ def read_colmap_points3D_binary(path_to_model_file):
             xyzs.append(binary_point_line_properties[1:4])
             rgbs.append(binary_point_line_properties[4:7])
             errors.append(binary_point_line_properties[7])
+            if point_ids is not None:
+                point_ids.append(binary_point_line_properties[0])
 
             # Skip track length and elements as they're not used
             track_length = read_next_bytes(fid, num_bytes=8, format_char_sequence="Q")[0]
             fid.seek(8 * track_length, 1)
 
     # Convert lists to numpy arrays all at once
-    return (
+    result = (
         np.array(xyzs, dtype=np.float64),
         np.array(rgbs, dtype=np.int32),
         np.array(errors, dtype=np.float64).reshape(-1, 1),
     )
+    if point_ids is not None:
+        return (*result, np.asarray(point_ids, dtype=np.uint64))
+    return result
 
 
 def read_colmap_intrinsics_text(path):

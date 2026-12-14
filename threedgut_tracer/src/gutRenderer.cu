@@ -19,6 +19,7 @@
 #endif
 #endif
 
+#include <3dgut/kernels/cuda/renderers/rgbScore.cuh>
 #include <3dgut/threedgut.cuh>
 
 #include <3dgut/renderer/gutRenderer.h>
@@ -98,6 +99,7 @@ inline uint32_t higherMsb(uint32_t n) {
 // TODO : per-stream n context cache
 struct GUTRenderer::GutRenderForwardContext {
     cudaStream_t cudaStream;
+    bool hasTileIntersections = false;
 
     GutRenderForwardContext(cudaStream_t iCudaStream)
         : cudaStream(iCudaStream) {
@@ -247,7 +249,9 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
                                                         int* particlesVisibilityCudaPtr,
                                                         Parameters& parameters,
                                                         int cudaDeviceIndex,
-                                                        cudaStream_t cudaStream) {
+                                                        cudaStream_t cudaStream,
+                                                        double* rgbScores,
+                                                        bool whiteBackground) {
 
     if (!m_forwardContext) {
         m_forwardContext = std::make_unique<GutRenderForwardContext>(cudaStream);
@@ -320,7 +324,8 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
         m_logger);
     cudaStreamSynchronize(cudaStream);
 
-    if (numParticleTileIntersections == 0) {
+    m_forwardContext->hasTileIntersections = numParticleTileIntersections != 0;
+    if (!m_forwardContext->hasTileIntersections) {
         return Status();
     }
 
@@ -415,6 +420,21 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
             parameters.m_dptrParametersBuffer);
 #endif
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
+
+#if FEATURE_TRANSFORM_TYPE == 0 && !FEATURE_OUTPUT_HALF
+        if (rgbScores) {
+            constexpr uint32_t warps = GUTParameters::Tiling::NumWarps;
+            const dim3 grid(div_round_up<uint32_t>(params.resolution.x, warps), params.resolution.y);
+            scoreRGB<<<grid, dim3(GUTParameters::Tiling::WarpSize, warps), 0, cudaStream>>>(
+                params, tileGrid.x,
+                static_cast<const uvec2*>(m_forwardContext->sortedTileRangeIndices.data()),
+                static_cast<const uint32_t*>(m_forwardContext->sortedTileParticleIdx.data()),
+                sensorRayOriginCudaPtr, sensorRayDirectionCudaPtr, sensorPoseToMat(sensorPoseInv),
+                static_cast<const vec3*>(m_forwardContext->particlesPrecomputedFeatures.data()),
+                parameters.m_dptrParametersBuffer, featureDensityCudaPtr, whiteBackground, rgbScores);
+            CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
+        }
+#endif
     }
 
     return Status();
@@ -429,6 +449,7 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
                                                          const float* featureDensityGradientCudaPtr,
                                                          vec3* worldRayOriginGradientCudaPtr,    // TODO: not implemented yet
                                                          vec3* worldRayDirectionGradientCudaPtr, // TODO: not implemented yet
+                                                         float* growthStats,
                                                          Parameters& parameters,
                                                          int cudaDeviceIndex,
                                                          cudaStream_t cudaStream) {
@@ -437,6 +458,11 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
         RETURN_ERROR(m_logger, ErrorCode::BadInput,
                      "[GUTRenderer] cannot render backward, invalid forward context on device %d, cudaStream = %p.",
                      cudaDeviceIndex, cudaStream);
+    }
+
+    // An empty forward skips tile sorting. Leave the zeroed gradients and accumulated growth stats untouched.
+    if (!m_forwardContext->hasTileIntersections) {
+        return Status();
     }
 
     DeviceLaunchesLogger deviceLaunchesLogger(m_logger, cudaDeviceIndex, reinterpret_cast<uint64_t>(cudaStream));
@@ -468,7 +494,8 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
 
     {
         const auto renderProfile = DeviceLaunchesLogger::ScopePush{deviceLaunchesLogger, "render-backward::render"};
-        ::renderBackward<<<dim3{tileGrid.x, tileGrid.y, 1u}, dim3{GUTParameters::Tiling::BlockX, GUTParameters::Tiling::BlockY, 1u}, 0, cudaStream>>>(
+        auto kernel              = growthStats ? ::renderBackward<true> : ::renderBackward<false>;
+        kernel<<<dim3{tileGrid.x, tileGrid.y, 1u}, dim3{GUTParameters::Tiling::BlockX, GUTParameters::Tiling::BlockY, 1u}, 0, cudaStream>>>(
             params,
             (const tcnn::uvec2*)m_forwardContext->sortedTileRangeIndices.data(),
             (const uint32_t*)m_forwardContext->sortedTileParticleIdx.data(),
@@ -490,7 +517,8 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
             (tcnn::vec4*)m_forwardContext->particlesProjectedConicOpacityGradient.data(),
             (float*)m_forwardContext->particlesGlobalDepthGradient.data(),
             (float*)m_forwardContext->particlesPrecomputedFeaturesGradient.data(),
-            parameters.m_dptrGradientsBuffer);
+            parameters.m_dptrGradientsBuffer,
+            reinterpret_cast<float3*>(growthStats));
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
     }
 

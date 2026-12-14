@@ -66,7 +66,8 @@ private:
         "Invalid resources",
         "Invalid inputs",
         "Out of memory",
-        "Missing implementation"};
+        "Missing implementation",
+        "Runtime error"};
     static ErrorCode _lastError;
 };
 
