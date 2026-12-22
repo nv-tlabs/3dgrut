@@ -17,6 +17,7 @@
 
 #include <3dgut/kernels/cuda/common/cudaMath.cuh>
 #include <3dgut/kernels/cuda/common/random.cuh>
+#include <3dgut/kernels/cuda/sensors/cameraProjections.cuh>
 #include <3dgut/renderer/renderParameters.h>
 
 template <int FeatN>
@@ -72,6 +73,22 @@ struct RayPayload {
     }
 };
 
+// Sensor-to-world transform for the ray of a given pixel.
+// Rolling shutter: every row (or column) is exposed at its own time, so its rays use the pose interpolated at that time.
+// The relative time matches the one used by projectPointWithShutter, so particles are shaded where they are projected.
+// Global shutter: all the pixels share the given transform.
+__device__ __inline__ tcnn::mat4x3 pixelSensorToWorldTransform(const threedgut::RenderParameters& params,
+                                                               const tcnn::uvec2& pixel,
+                                                               const tcnn::mat4x3& sensorToWorldTransform) {
+    if (params.sensorModel.shutterType == threedgut::TSensorModel::GlobalShutter) {
+        return sensorToWorldTransform;
+    }
+    const float alpha = threedgut::relativeShutterTime(
+        params.sensorModel, params.resolution, tcnn::vec2{pixel.x + 0.5f, pixel.y + 0.5f});
+    return threedgut::sensorPoseToMat(threedgut::sensorPoseInverse(
+        threedgut::interpolatedSensorPose(params.sensorState.startPose, params.sensorState.endPose, alpha)));
+}
+
 template <typename RayPayloadT>
 __device__ __inline__ RayPayloadT initializeRay(const threedgut::RenderParameters& params,
                                                 const tcnn::vec3* __restrict__ sensorRayOriginPtr,
@@ -90,8 +107,10 @@ __device__ __inline__ RayPayloadT initializeRay(const threedgut::RenderParameter
     ray.transmittance = 1.0f;
     ray.features      = tcnn::vec<RayPayloadT::FeatDim>::zero();
 
-    ray.origin    = sensorToWorldTransform * tcnn::vec4(sensorRayOriginPtr[ray.idx], 1.0f);
-    ray.direction = tcnn::mat3(sensorToWorldTransform) * sensorRayDirectionPtr[ray.idx];
+    const tcnn::mat4x3 rayToWorldTransform = pixelSensorToWorldTransform(params, tcnn::uvec2{x, y}, sensorToWorldTransform);
+
+    ray.origin    = rayToWorldTransform * tcnn::vec4(sensorRayOriginPtr[ray.idx], 1.0f);
+    ray.direction = tcnn::mat3(rayToWorldTransform) * sensorRayDirectionPtr[ray.idx];
 
     ray.tMinMax   = params.objectAABB.ray_intersect(ray.origin, ray.direction);
     ray.tMinMax.x = fmaxf(ray.tMinMax.x, 0.0f);
@@ -140,8 +159,10 @@ __device__ __inline__ RayPayloadT initializeRayPerPixel(const threedgut::RenderP
     ray.transmittance = 1.0f;
     ray.features      = tcnn::vec<RayPayloadT::FeatDim>::zero();
 
-    ray.origin    = sensorToWorldTransform * tcnn::vec4(sensorRayOriginPtr[ray.idx], 1.0f);
-    ray.direction = tcnn::mat3(sensorToWorldTransform) * sensorRayDirectionPtr[ray.idx];
+    const tcnn::mat4x3 rayToWorldTransform = pixelSensorToWorldTransform(params, pixel, sensorToWorldTransform);
+
+    ray.origin    = rayToWorldTransform * tcnn::vec4(sensorRayOriginPtr[ray.idx], 1.0f);
+    ray.direction = tcnn::mat3(rayToWorldTransform) * sensorRayDirectionPtr[ray.idx];
 
     ray.tMinMax   = params.objectAABB.ray_intersect(ray.origin, ray.direction);
     ray.tMinMax.x = fmaxf(ray.tMinMax.x, 0.0f);
