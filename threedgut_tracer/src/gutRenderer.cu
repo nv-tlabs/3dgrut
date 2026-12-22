@@ -262,7 +262,8 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
     };
     const uint32_t numParticles = parameters.values.numParticles;
 
-    // NOTE: to properly support rolling shutter camera, we need to interpolate sensor pose in the kernel
+    // NOTE: mid-exposure pose, used for depth sorting and particle colors. For rolling shutter cameras, the rays use
+    // the pose interpolated per pixel in the kernel (see pixelSensorToWorldTransform)
     const TSensorPose sensorPose    = interpolatedSensorPose(params.sensorState.startPose, params.sensorState.endPose, 0.5f); // Transform from world to sensor space
     const TSensorPose sensorPoseInv = sensorPoseInverse(sensorPose);                                                          // Transform from sensor to world space
 
@@ -448,7 +449,8 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
     };
     const uint32_t numParticles = parameters.values.numParticles;
 
-    // NOTE: to properly support rolling shutter camera, we need to interpolate sensor pose in the kernel
+    // NOTE: mid-exposure pose, used for depth sorting and particle colors. For rolling shutter cameras, the rays use
+    // the pose interpolated per pixel in the kernel (see pixelSensorToWorldTransform)
     const TSensorPose sensorPose    = interpolatedSensorPose(params.sensorState.startPose, params.sensorState.endPose, 0.5f); // Transform from world to sensor space
     const TSensorPose sensorPoseInv = sensorPoseInverse(sensorPose);                                                          // Transform from sensor to world space
 
