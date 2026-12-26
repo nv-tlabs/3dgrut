@@ -22,7 +22,12 @@
 #include <pybind11_json/pybind11_json.hpp>
 
 #include <deque>
+#include <map>
 #include <string>
+
+#ifndef GAUSSIAN_FIBER_REUSE
+#define GAUSSIAN_FIBER_REUSE 0
+#endif
 
 using TTimestamp = int64_t;
 
@@ -62,7 +67,9 @@ public:
           TTimestamp startTimestamp,
           TTimestamp endTimestamp,
           torch::Tensor sensorsStartPose,
-          torch::Tensor sensorsEndPose);
+          torch::Tensor sensorsEndPose,
+          bool fiberReuse      = false,
+          bool fiberInputsSame = false);
 
     std::tuple<torch::Tensor, torch::Tensor>
     traceBwd(uint32_t frameNumber, int numActiveFeatures,
@@ -87,4 +94,7 @@ public:
 
     std::map<std::string, float>
     collectTimes();
+
+    std::map<std::string, uint32_t>
+    lastFiberStats() const;
 };

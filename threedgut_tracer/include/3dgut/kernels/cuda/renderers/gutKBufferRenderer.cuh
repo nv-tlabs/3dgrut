@@ -32,6 +32,9 @@ struct HitParticleT<false> {
     int idx                            = -1;
     float hitT                         = InvalidHitT;
     float alpha                        = 0.0f;
+#if GAUSSIAN_FIBER_REUSE
+    uint32_t multiplicity = 1;
+#endif
 };
 
 // NHT case extends with the per-ray canonical intersection point used by the
@@ -139,6 +142,9 @@ struct GUTKBufferRenderer : Params {
     struct PrefetchedParticleData {
         uint32_t idx;
         DensityParameters densityParameters;
+#if GAUSSIAN_FIBER_REUSE
+        uint32_t multiplicity;
+#endif
     };
 
     struct PrefetchedRawParticleData {
@@ -197,27 +203,62 @@ struct GUTKBufferRenderer : Params {
             ray.transmittance *= (1.0 - hitParticle.alpha);
 
         } else {
-            const float hitWeight =
-                particles.densityIntegrateHit(hitParticle.alpha,
-                                              ray.transmittance,
-                                              hitParticle.hitT,
-                                              ray.hitT);
+#if GAUSSIAN_FIBER_REUSE
+            if (hitParticle.multiplicity > 1) {
+                // Sequential blending of `multiplicity` identical copies,
+                // including the per-copy MinTransmittanceThreshold early stop.
+                const float oneMinusAlpha   = 1.0f - hitParticle.alpha;
+                float t                     = ray.transmittance;
+                float hitWeight             = 0.0f;
+                uint32_t processed          = 0;
+                const uint32_t multiplicity = hitParticle.multiplicity;
+                while (processed < multiplicity) {
+                    hitWeight += hitParticle.alpha * t;
+                    t *= oneMinusAlpha;
+                    ++processed;
+                    if (t < Particles::MinTransmittanceThreshold) {
+                        break;
+                    }
+                }
+                if constexpr (Params::PerRayParticleFeatures) {
+                    particles.featureIntegrateFwd(
+                        hitWeight,
+                        particles.featuresFromBuffer(hitParticle.idx, ray.direction, hitParticle.canonicalIntersection),
+                        ray.features);
+                } else {
+                    particles.featureIntegrateFwd(hitWeight,
+                                                  tcnn::max(particleFeatures[hitParticle.idx], 0.f),
+                                                  ray.features);
+                }
+                ray.hitT += hitParticle.hitT * hitWeight;
+                if (hitWeight > 0.0f)
+                    ray.countHit(processed);
+                ray.transmittance = t;
+            } else
+#endif
+            {
+                const float hitWeight =
+                    particles.densityIntegrateHit(hitParticle.alpha,
+                                                  ray.transmittance,
+                                                  hitParticle.hitT,
+                                                  ray.hitT);
 
-            // `if constexpr` branches so the SH specialization of Hit (which
-            // has no `canonicalIntersection` member) is not instantiated with
-            // a missing field reference.
-            if constexpr (Params::PerRayParticleFeatures) {
-                particles.featureIntegrateFwd(hitWeight,
-                                              particles.featuresFromBuffer(hitParticle.idx, ray.direction, hitParticle.canonicalIntersection),
-                                              ray.features);
-            } else {
-                particles.featureIntegrateFwd(hitWeight,
-                                              tcnn::max(particleFeatures[hitParticle.idx], 0.f),
-                                              ray.features);
+                // `if constexpr` branches so the SH specialization of Hit (which
+                // has no `canonicalIntersection` member) is not instantiated with
+                // a missing field reference.
+                if constexpr (Params::PerRayParticleFeatures) {
+                    particles.featureIntegrateFwd(hitWeight,
+                                                  particles.featuresFromBuffer(hitParticle.idx, ray.direction, hitParticle.canonicalIntersection),
+                                                  ray.features);
+                } else {
+                    particles.featureIntegrateFwd(hitWeight,
+                                                  tcnn::max(particleFeatures[hitParticle.idx], 0.f),
+                                                  ray.features);
+                }
+
+                if (hitWeight > 0.0f)
+                    ray.countHit();
             }
-
-            if (hitWeight > 0.0f)
-                ray.countHit();
         }
 
         if (ray.transmittance < Particles::MinTransmittanceThreshold) {
@@ -257,6 +298,11 @@ struct GUTKBufferRenderer : Params {
             particles.initializeDensityGradient(parametersGradient);
         }
         particles.initializeFeatures(parameters);
+#if GAUSSIAN_FIBER_REUSE
+        if constexpr (!Backward) {
+            particles.initializeFiberMultiplicity(parameters);
+        }
+#endif
         if constexpr (Backward && Params::PerRayParticleFeatures) {
             particles.initializeFeaturesGradient(parametersGradient);
         }
@@ -296,7 +342,15 @@ struct GUTKBufferRenderer : Params {
             if (toProcessSortedIndex < tileParticleRangeIndices.y) {
                 const uint32_t particleIdx = sortedTileParticleIdxPtr[toProcessSortedIndex];
                 if (particleIdx != GUTParameters::InvalidParticleIdx) {
-                    prefetchedParticlesData[tileThreadIdx] = {particleIdx, particles.fetchDensityParameters(particleIdx)};
+                    prefetchedParticlesData[tileThreadIdx].idx               = particleIdx;
+                    prefetchedParticlesData[tileThreadIdx].densityParameters = particles.fetchDensityParameters(particleIdx);
+#if GAUSSIAN_FIBER_REUSE
+                    uint32_t multiplicity = 1u;
+                    if constexpr (!Backward) {
+                        multiplicity = particles.fiberMultiplicity(particleIdx);
+                    }
+                    prefetchedParticlesData[tileThreadIdx].multiplicity = multiplicity;
+#endif
                 } else {
                     prefetchedParticlesData[tileThreadIdx].idx = GUTParameters::InvalidParticleIdx;
                 }
@@ -316,6 +370,11 @@ struct GUTKBufferRenderer : Params {
 
                 HitParticle hitParticle;
                 hitParticle.idx = particleData.idx;
+#if GAUSSIAN_FIBER_REUSE
+                if constexpr (!Backward) {
+                    hitParticle.multiplicity = particleData.multiplicity;
+                }
+#endif
                 // `canonicalScratch` is only written when the SH specialization
                 // of Hit has no canonicalIntersection field; compiler elides it.
                 float3 canonicalScratch = make_float3(0.f, 0.f, 0.f);

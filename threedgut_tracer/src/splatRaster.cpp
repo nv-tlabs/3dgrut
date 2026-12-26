@@ -191,10 +191,23 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
                    TTimestamp startTimestamp,
                    TTimestamp endTimestamp,
                    torch::Tensor sensorsStartPose,
-                   torch::Tensor sensorsEndPose) {
+                   torch::Tensor sensorsEndPose,
+                   bool fiberReuse,
+                   bool fiberInputsSame) {
+#if !GAUSSIAN_FIBER_REUSE
+    (void)fiberReuse;
+    (void)fiberInputsSame;
+#endif
 
     const int cudaDeviceIndex = rayOrigin.get_device();
     cudaStream_t cudaStream   = at::cuda::getCurrentCUDAStream(cudaDeviceIndex);
+
+    // Validate before staging shared parameter buffers (and output tensors), so
+    // a rejected call cannot leave queued uploads that overwrite live state.
+    threedgut::ErrorCode validationStatus = m_renderer->validateForwardStream(cudaDeviceIndex, cudaStream, fiberReuse);
+    TORCH_CHECK(validationStatus == threedgut::ErrorCode::None,
+                "[3dgut] renderForward failed: ",
+                threedgut::Status::message(validationStatus));
 
     const int width  = rayOrigin.size(2);
     const int height = rayOrigin.size(1);
@@ -219,6 +232,12 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
     m_parameters.values.radianceSphDegree          = numActiveFeatures;
     m_parameters.parameters.dptrDensityParameters  = voidDataPtr(particleDensity);
     m_parameters.parameters.dptrRadianceParameters = voidDataPtr(particleRadianceKernel);
+#if GAUSSIAN_FIBER_REUSE
+    m_parameters.parameters.dptrFiberMultiplicity = nullptr;
+    m_parameters.featureRowStride                 = particleRadianceKernel.dim() > 1
+                                                        ? static_cast<uint32_t>(particleRadianceKernel.size(1))
+                                                        : 0u;
+#endif
     m_parameters.valuesBuffer.setFromHost(&m_parameters.values, sizeof(m_parameters.values), reinterpret_cast<uint64_t>(cudaStream), m_logger);
     m_parameters.parametersBuffer.setFromHost(&m_parameters.parameters, sizeof(m_parameters.parameters), reinterpret_cast<uint64_t>(cudaStream), m_logger);
 
@@ -249,7 +268,12 @@ SplatRaster::trace(uint32_t frameNumber, int numActiveFeatures,
         reinterpret_cast<int*>(voidDataPtr(particleVisibility)),
         m_parameters,
         cudaDeviceIndex,
-        cudaStream);
+        cudaStream,
+        fiberReuse,
+        fiberInputsSame);
+    TORCH_CHECK(status == threedgut::ErrorCode::None,
+                "[3dgut] renderForward failed: ",
+                threedgut::Status::message(status));
 
     CUDA_CHECK_LAST(m_logger);
 
@@ -281,6 +305,11 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
     const int cudaDeviceIndex = rayOrigin.get_device();
     cudaStream_t cudaStream   = at::cuda::getCurrentCUDAStream(cudaDeviceIndex);
 
+    threedgut::ErrorCode validationStatus = m_renderer->validateBackwardStream(cudaDeviceIndex, cudaStream);
+    TORCH_CHECK(validationStatus == threedgut::ErrorCode::None,
+                "[3dgut] renderBackward failed: ",
+                threedgut::Status::message(validationStatus));
+
     const int width  = rayOrigin.size(2);
     const int height = rayOrigin.size(1);
 
@@ -305,8 +334,11 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
     m_parameters.values.radianceSphDegree          = numActiveFeatures;
     m_parameters.parameters.dptrDensityParameters  = voidDataPtr(particleDensity);
     m_parameters.parameters.dptrRadianceParameters = voidDataPtr(particleRadianceKernel);
-    m_parameters.gradients.dptrDensityGradients    = voidDataPtr(particleDensityGradient);
-    m_parameters.gradients.dptrRadianceGradients   = voidDataPtr(particleRadianceGradient);
+#if GAUSSIAN_FIBER_REUSE
+    m_parameters.parameters.dptrFiberMultiplicity = nullptr;
+#endif
+    m_parameters.gradients.dptrDensityGradients  = voidDataPtr(particleDensityGradient);
+    m_parameters.gradients.dptrRadianceGradients = voidDataPtr(particleRadianceGradient);
     m_parameters.valuesBuffer.setFromHost(&m_parameters.values, sizeof(m_parameters.values), reinterpret_cast<uint64_t>(cudaStream), m_logger);
     m_parameters.parametersBuffer.setFromHost(&m_parameters.parameters, sizeof(m_parameters.parameters), reinterpret_cast<uint64_t>(cudaStream), m_logger);
     m_parameters.gradientsBuffer.setFromHost(&m_parameters.gradients, sizeof(m_parameters.gradients), reinterpret_cast<uint64_t>(cudaStream), m_logger);
@@ -339,6 +371,9 @@ SplatRaster::traceBwd(uint32_t frameNumber, int numActiveFeatures,
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayOriginGradient)) : nullptr,
         rayBackpropagation ? reinterpret_cast<tcnn::vec3*>(voidDataPtr(rayDirectionGradient)) : nullptr,
         m_parameters, cudaDeviceIndex, cudaStream);
+    TORCH_CHECK(status == threedgut::ErrorCode::None,
+                "[3dgut] renderBackward failed: ",
+                threedgut::Status::message(status));
 
     CUDA_CHECK_LAST(m_logger);
 
@@ -379,4 +414,15 @@ SplatRaster::collectTimes() {
     }
 
     return m_timings;
+}
+
+std::map<std::string, uint32_t>
+SplatRaster::lastFiberStats() const {
+    const auto s = m_renderer->lastFiberStats();
+    return {
+        {"enabled", s.enabled},
+        {"cache_hit", s.cacheHit},
+        {"num_input", s.numInput},
+        {"num_fibers", s.numFibers},
+    };
 }
