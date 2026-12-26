@@ -15,6 +15,7 @@
 
 import logging
 import math
+import weakref
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 _3dgut_plugin = None
 
 
-def load_3dgut_plugin(conf):
+def load_3dgut_plugin(conf, require_fiber_reuse=False):
     global _3dgut_plugin
     if _3dgut_plugin is None:
 
@@ -44,6 +45,16 @@ def load_3dgut_plugin(conf):
 
             tdgut = setup_3dgut(conf)
         _3dgut_plugin = tdgut
+    if require_fiber_reuse:
+        compiled = getattr(_3dgut_plugin, "fiber_reuse_compiled", None)
+        if not (compiled is not None and compiled()):
+            raise RuntimeError(
+                "render.splat.fiber_reuse=true requires the 3DGUT extension to be built with "
+                "GAUSSIAN_FIBER_REUSE=1, but the loaded extension was compiled without fiber-reuse "
+                "support. Start a fresh process with fiber_reuse enabled first, or rebuild the "
+                "extension with GAUSSIAN_FIBER_REUSE=1."
+            )
+    return _3dgut_plugin
 
 
 # ----------------------------------------------------------------------------
@@ -171,6 +182,8 @@ class Tracer:
             mog_sph,
             sensor_params,
             sensor_poses,
+            fiber_reuse,
+            fiber_inputs_same,
         ):
             particle_density = torch.concat(
                 [mog_pos, mog_dns, mog_rot, mog_scl, torch.zeros_like(mog_dns)], dim=1
@@ -197,6 +210,8 @@ class Tracer:
                 sensor_poses.timestamps_us[1],
                 sensor_poses.T_world_sensors[0],
                 sensor_poses.T_world_sensors[1],
+                fiber_reuse,
+                fiber_inputs_same,
             )
 
             ctx.save_for_backward(
@@ -282,6 +297,8 @@ class Tracer:
                 mog_sph_grd.contiguous(),
                 None,  # sensor_params
                 None,  # sensor_poses
+                None,  # fiber_reuse
+                None,  # fiber_inputs_same
             )
 
     def __init__(self, conf):
@@ -289,9 +306,13 @@ class Tracer:
         self.conf = conf
 
         torch.zeros(1, device=self.device)  # Create a dummy tensor to force cuda context init
-        load_3dgut_plugin(conf)
+        self._fiber_reuse_enabled = bool(OmegaConf.select(conf, "render.splat.fiber_reuse", default=False))
+        load_3dgut_plugin(conf, require_fiber_reuse=self._fiber_reuse_enabled)
 
         self.tracer_wrapper = _3dgut_plugin.SplatRaster(OmegaConf.to_container(conf))
+        # Weak identity hint: the model owns this tracer, so a strong reference
+        # here would keep a dropped model (and its GPU tensors) alive.
+        self._last_fiber_model = None
 
     @property
     def timings(self):
@@ -308,6 +329,42 @@ class Tracer:
 
         num_gaussians = gaussians.num_gaussians
         with torch.cuda.nvtx.range(f"model.forward({num_gaussians} gaussians)"):
+            rays_o_contig = rays_o.contiguous()
+            rays_d_contig = rays_d.contiguous()
+            mog_pos = gaussians.positions.contiguous()
+            mog_rot = gaussians.get_rotation().contiguous()
+            mog_scl = gaussians.get_scale().contiguous()
+            mog_dns = gaussians.get_density().contiguous()
+            mog_sph = gaussians.get_features().contiguous()
+
+            # Exact fiber reuse is forward/inference only. When this call can
+            # require gradients, use the baseline path so traceBwd matches the
+            # saved full-size particle tensors.
+            fiber_reuse = False
+            if self._fiber_reuse_enabled and not train:
+                grad_inputs = (
+                    rays_o_contig,
+                    rays_d_contig,
+                    mog_pos,
+                    mog_rot,
+                    mog_scl,
+                    mog_dns,
+                    mog_sph,
+                )
+                fiber_reuse = (not torch.is_grad_enabled()) or not any(t.requires_grad for t in grad_inputs)
+
+            fiber_inputs_same = False
+            if fiber_reuse:
+                last_model = self._last_fiber_model() if self._last_fiber_model is not None else None
+                fiber_inputs_same = last_model is gaussians
+                try:
+                    self._last_fiber_model = weakref.ref(gaussians)
+                except TypeError:
+                    self._last_fiber_model = None
+                    fiber_inputs_same = False
+            else:
+                self._last_fiber_model = None
+
             (
                 pred_features_alpha,
                 pred_dist,
@@ -317,15 +374,17 @@ class Tracer:
                 self.tracer_wrapper,
                 frame_id,
                 gaussians.n_active_features,
-                rays_o.contiguous(),
-                rays_d.contiguous(),
-                gaussians.positions.contiguous(),
-                gaussians.get_rotation().contiguous(),
-                gaussians.get_scale().contiguous(),
-                gaussians.get_density().contiguous(),
-                gaussians.get_features().contiguous(),
+                rays_o_contig,
+                rays_d_contig,
+                mog_pos,
+                mog_rot,
+                mog_scl,
+                mog_dns,
+                mog_sph,
                 sensor,
                 poses,
+                fiber_reuse,
+                fiber_inputs_same,
             )
 
             # pred_features_alpha is [..., RAY_FEATURE_DIM + 1]: features (fp32) + density

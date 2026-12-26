@@ -17,10 +17,17 @@
 
 #include <threedgutSlang.cuh>
 
+#ifndef GAUSSIAN_FIBER_REUSE
+#define GAUSSIAN_FIBER_REUSE 0
+#endif
+
 struct model_InternalParams {
     static constexpr int GlobalParametersValueBufferIndex = 0;
     static constexpr int DensityRawParametersBufferIndex  = 1;
     static constexpr int FeaturesRawParametersBufferIndex = 2;
+#if GAUSSIAN_FIBER_REUSE
+    static constexpr int FiberMultiplicityBufferIndex = 3;
+#endif
 
     static constexpr int DensityRawParametersGradientBufferIndex  = 0;
     static constexpr int FeaturesRawParametersGradientBufferIndex = 1;

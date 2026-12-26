@@ -19,6 +19,19 @@
 #include <3dgut/renderer/gutRendererParameters.h>
 #include <3dgut/renderer/renderParameters.h>
 
+// Shared by the projector and fiber dedup so raw depth ordering keys are
+// computed by the same device code (including FMA contraction).
+__device__ __forceinline__ float gutParticleGlobalDepth(const tcnn::vec3& particlePosition,
+                                                        const tcnn::vec3& sensorWorldPosition,
+                                                        const tcnn::mat4x3& sensorViewMatrix) {
+    if constexpr (TGUTProjectorParams::GlobalZOrder) {
+        return particlePosition.x * sensorViewMatrix[0][2] + particlePosition.y * sensorViewMatrix[1][2] +
+               particlePosition.z * sensorViewMatrix[2][2] + sensorViewMatrix[3][2];
+    } else {
+        return tcnn::length(particlePosition - sensorWorldPosition);
+    }
+}
+
 template <typename Particles, typename Params, typename UTParams>
 struct GUTProjector : Params, UTParams {
 
@@ -312,13 +325,8 @@ struct GUTProjector : Params, UTParams {
         particlesProjectedPositionPtr[particleIdx]     = particleProjCenter;
         particlesProjectedConicOpacityPtr[particleIdx] = particleProjConicOpacity;
         particlesProjectedExtentPtr[particleIdx]       = particleProjExtent;
-        if constexpr (Params::GlobalZOrder) {
-            const tcnn::vec3& particleMean       = particles.position(particleParameters);
-            particlesGlobalDepthPtr[particleIdx] = (particleMean.x * sensorViewMatrix[0][2] + particleMean.y * sensorViewMatrix[1][2] +
-                                                    particleMean.z * sensorViewMatrix[2][2] + sensorViewMatrix[3][2]);
-        } else {
-            particlesGlobalDepthPtr[particleIdx] = particleSensorDistance;
-        }
+        particlesGlobalDepthPtr[particleIdx]           = gutParticleGlobalDepth(
+            particles.position(particleParameters), sensorWorldPosition, sensorViewMatrix);
     }
 
     static inline __device__ void expand(tcnn::uvec2 tileGrid,

@@ -31,6 +31,8 @@
 
 #include <3dgut/sensors/cameraModels.h>
 
+#include <pybind11/stl.h>
+
 threedgut::CameraModelParameters
 fromOpenCVPinholeCameraModelParameters(std::array<uint64_t, 2> _resolution,
                                        threedgut::CameraModelParameters::ShutterType shutter_type,
@@ -104,9 +106,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     pybind11::class_<SplatRaster>(m, "SplatRaster")
         .def(pybind11::init<const nlohmann::json&>())
-        .def("trace", &SplatRaster::trace)
+        .def("trace",
+             &SplatRaster::trace,
+             py::arg("frameNumber"),
+             py::arg("numActiveFeatures"),
+             py::arg("particleDensity"),
+             py::arg("particleRadiance"),
+             py::arg("rayOrigin"),
+             py::arg("rayDirection"),
+             py::arg("rayTimestamp"),
+             py::arg("sensorModel"),
+             py::arg("startTimestamp"),
+             py::arg("endTimestamp"),
+             py::arg("sensorsStartPose"),
+             py::arg("sensorsEndPose"),
+             py::arg("fiberReuse")      = false,
+             py::arg("fiberInputsSame") = false)
         .def("trace_bwd", &SplatRaster::traceBwd)
-        .def("collect_times", &SplatRaster::collectTimes);
+        .def("collect_times", &SplatRaster::collectTimes)
+        .def("last_fiber_stats", &SplatRaster::lastFiberStats);
 
     py::enum_<threedgut::CameraModelParameters::ShutterType>(m, "ShutterType")
         .value("ROLLING_TOP_TO_BOTTOM", threedgut::CameraModelParameters::ShutterType::RollingTopToBottomShutter)
@@ -121,6 +139,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     py::class_<threedgut::CameraModelParameters>(m, "CameraModelParameters")
         .def(py::init<>());
+
+    m.def("fiber_reuse_compiled", []() {
+#if GAUSSIAN_FIBER_REUSE
+        return true;
+#else
+        return false;
+#endif
+    });
 
     m.def("fromOpenCVPinholeCameraModelParameters", &fromOpenCVPinholeCameraModelParameters,
           py::arg("resolution"),

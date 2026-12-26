@@ -54,6 +54,15 @@ struct ShRadiativeGaussianVolumetricFeaturesParticles : Params, public ExtParams
         m_densityRawParameters.ptr =
             parameters.bufferPtr<DensityRawParameters>(Params::DensityRawParametersBufferIndex);
     }
+#if GAUSSIAN_FIBER_REUSE
+    __forceinline__ __device__ void initializeFiberMultiplicity(threedgut::MemoryHandles parameters) {
+        m_fiberMultiplicityPtr = parameters.template bufferPtr<uint32_t>(Params::FiberMultiplicityBufferIndex);
+    }
+
+    __forceinline__ __device__ uint32_t fiberMultiplicity(uint32_t particleIdx) const {
+        return (m_fiberMultiplicityPtr != nullptr) ? m_fiberMultiplicityPtr[particleIdx] : 1u;
+    }
+#endif
 
     __forceinline__ __device__ void initializeDensityGradient(threedgut::MemoryHandles parametersGradient) {
         if constexpr (TDifferentiable) {
@@ -585,4 +594,7 @@ private:
 
     int m_featureActiveShDegree = 0;
     ShRadiativeGaussianParticlesBuffer<float, TDifferentiable> m_featureRawParameters; // gradPtr always fp32; ptr cast to TFeatureRawParamPtr for reads
+#if GAUSSIAN_FIBER_REUSE
+    const uint32_t* m_fiberMultiplicityPtr = nullptr;
+#endif
 };

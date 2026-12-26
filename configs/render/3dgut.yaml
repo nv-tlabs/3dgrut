@@ -25,3 +25,7 @@ splat: # 3DGUT-specific settings
   k_buffer_size: 0  # 0 means unsorted
   global_z_order: true
   fine_grained_load_balancing: false
+  # Exact full-state fiber dedup for forward/inference (no-grad calls only).
+  # Requires building with -DGAUSSIAN_FIBER_REUSE=1; setting true on a build
+  # without support raises an error in Tracer instead of being ignored.
+  fiber_reuse: false

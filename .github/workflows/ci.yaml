@@ -95,6 +95,48 @@ jobs:
           fi
           exit $rc
 
+  fiber-reuse-gpu:
+    name: 3DGUT fiber reuse (GPU)
+    # Requires a self-hosted CUDA GPU runner with labels: self-hosted, linux, gpu.
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 60
+    steps:
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.34
+        id: cuda-toolkit
+        with:
+          cuda: "12.8.1"
+          method: network
+
+      - name: Install UV
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          python-version: "3.11"
+          enable-cache: "true"
+
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install 3DGRUT including all dependencies
+        run: |
+          git config --global --add safe.directory "$(pwd)"
+          ./install_env_uv.sh
+        env:
+          CUDA_VERSION: "12.8.1"
+
+      - name: Verify CUDA device
+        run: nvidia-smi
+
+      - name: Test 3DGUT fiber reuse (fails if CUDA cannot execute)
+        env:
+          THREEDGUT_REQUIRE_CUDA: "1"
+        run: |
+          source .venv/bin/activate
+          export TORCH_CUDA_ARCH_LIST="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1)"
+          python -m pytest threedgut_tracer/tests/test_fiber_reuse.py -v
+
   ci-uv-windows:
     name: ci-uv-windows (CUDA ${{ matrix.cuda_version }})
     # Pinned to windows-2022 (VS 2022 / MSVC 14.4x). windows-latest moved to the
